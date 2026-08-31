@@ -341,6 +341,20 @@ class _NumbaMagnetization(Magnetization):
                              f'expected ({n_delays}, {N}).')
         return np.ascontiguousarray(strain)
 
+    # -- the kernel's parameter bundle ------------------------------------
+    def _bundle(self, p):
+        """The per-layer material arrays, in the order the kernel unpacks.
+
+        One tuple rather than twenty-two positional arguments. The union of
+        both models' parameters travels together and each right-hand side
+        reads the ones it uses -- `alpha`/`R` for LLG, `lam`/`mu_at` for LLB
+        -- which is what lets a single RK4 driver step either of them.
+        """
+        return (p['gamma'], p['Tc'], p['aniso'], p['aniso_exp'],
+                p['aniso_kind'], p['aniso_coeff'], p['m_sat'], p['A_exch'],
+                p['thickness'], p['J_inter'], p['me_coeff'], p['me_q'],
+                p['alpha'], p['R'], p['lam'], p['mu_at'], p['J0_AB'])
+
     # -- the delay loop ---------------------------------------------------
     def _integrate(self, m, delays, dt, step):
         """Walk the delay grid, calling `step(m, n_steps, dt, t_now)`."""
@@ -380,13 +394,41 @@ class _NumbaMagnetization(Magnetization):
 
 
 class LLGNumba(_NumbaMagnetization):
-    """LLG + Koopmans M3TM on a Numba RK4 kernel.
+    """LLG on a Numba RK4 kernel: direction from LLG, magnitude from a model.
+
+    LLG conserves ``|m|`` -- both of its terms are cross products with ``m``,
+    so neither can change the length. Demagnetization therefore has to be
+    supplied, and ``magnitude`` is the choice of how:
+
+    ``'m3tm'``
+        Koopmans' rate equation, driven by the electron and phonon
+        temperatures. This is the historical behaviour and the default.
+    ``'3tm'``
+        Adiabatic to a real spin bath: ``|m|`` is held at ``m_e(T_s)``, the
+        mean-field equilibrium at the spin temperature, while LLG evolves the
+        direction. Needs a ``temp_map`` whose column 2 is that spin
+        temperature -- declare a real spin bath in the material file and the
+        heat solver produces it as an ordinary third subsystem.
+    ``None``
+        Bare LLG. ``|m|`` is conserved to integration error, which is the
+        right choice for pure precession and the cleanest thing to test
+        against.
+
+    For the other route -- longitudinal relaxation as part of the equation of
+    motion rather than bolted on -- use :class:`LLBNumba`.
+
+    ONE INTEGRATION RULE. If this class applies the M3TM rate, the *heat*
+    structure must not also carry an M3TM subsystem, or ``m`` is computed
+    twice from the same rate law by two solvers that will not agree. Heat-side
+    M3TM gives a scalar ``m`` coupled to the baths; this gives a vector. Pick
+    one.
 
     Args:
         S (Structure): sample structure.
         force_recalc (bool): force recalculation of results.
 
     Keyword Args:
+        magnitude (str or None): ``'m3tm'`` (default), ``'3tm'`` or ``None``.
         dt (float): fixed time step [s]. Default None, which picks the step
             from the precession frequency and the M3TM rate.
         safety (float): fraction of the stability limit used when ``dt`` is
@@ -397,6 +439,54 @@ class LLGNumba(_NumbaMagnetization):
 
     _MODEL = 'llg'
     _NAME = 'LLG'
+    _MAGNITUDE_MODES = {'m3tm': _kernel.LONG_M3TM, '3tm': _kernel.LONG_3TM,
+                        None: _kernel.LONG_NONE, 'none': _kernel.LONG_NONE}
+
+    def __init__(self, S, force_recalc, **kwargs):
+        mode = kwargs.pop('magnitude', 'm3tm')
+        key = mode.lower() if isinstance(mode, str) else mode
+        if key not in self._MAGNITUDE_MODES:
+            raise ValueError(
+                f"magnitude={mode!r} is not a demagnetization model; expected "
+                f"'m3tm', '3tm' or None")
+        self.magnitude = key
+        self._long_mode = self._MAGNITUDE_MODES[key]
+        super().__init__(S, force_recalc, **kwargs)
+
+    def get_hash(self, **kwargs):
+        """The magnitude model changes the answer, so it changes the key."""
+        return super().get_hash(magnitude=str(self.magnitude), **kwargs)
+
+    def _drive_temps(self, kwargs, N, S):
+        """The two temperature arrays the kernel steps with.
+
+        Which columns of `temp_map` are read depends on what drives the
+        magnitude, so it is decided here rather than assumed:
+
+        ``'m3tm'``  electrons and phonons -- Koopmans' rate needs both.
+        ``'3tm'``   the SPIN temperature, column 2, in both slots. This is a
+                    real bath with its own heat capacity, not the M3TM's
+                    magnetization-in-a-temperature-slot; asking for it when
+                    the sample has no spin subsystem is an error rather than
+                    a silent fallback to the electron temperature, which
+                    would quietly answer a different question.
+        ``None``    nothing reads them; the electron column is passed twice.
+        """
+        if self.magnitude == '3tm':
+            temp_map = np.asarray(kwargs.get('temp_map'), dtype=float)
+            if temp_map.ndim != 3 or temp_map.shape[2] < 3:
+                raise ValueError(
+                    "magnitude='3tm' needs a temp_map of shape (M, N, K>=3) "
+                    "whose column 2 is a real SPIN TEMPERATURE. Declare a "
+                    "spin bath on the magnetic material -- a heat capacity, "
+                    "zero conductivity and a coupling to the electrons -- and "
+                    "the heat solver returns it as an ordinary third "
+                    "subsystem. A two-column map cannot supply one.")
+            ts = temp_map[..., 2]
+            ts = np.ascontiguousarray(np.repeat(ts[:, :, None], S, axis=2))
+            return ts, ts
+        return self._temp_arrays(kwargs, N, S,
+                                 need_two=(self.magnitude == 'm3tm'))
 
     def __str__(self):
         return 'Numba LLG with Koopmans M3TM longitudinal term\n' + super().__str__()
@@ -429,7 +519,7 @@ class LLGNumba(_NumbaMagnetization):
         N, S = p['N'], p['S']
 
         H_ext = np.asarray(kwargs.get('H_ext', np.zeros(3)), dtype=float)
-        temp_e, temp_p = self._temp_arrays(kwargs, N, S, need_two=True)
+        temp_e, temp_p = self._drive_temps(kwargs, N, S)
         eta = self._strain_array(kwargs, len(delays), N)
         m = self._init_cartesian(kwargs.get('init_mag', np.array([1.0, 0.0, 0.0])),
                                  p, p['J0_AB'])
@@ -460,13 +550,15 @@ class LLGNumba(_NumbaMagnetization):
             self.disp_message(f'LLG time step: {dt*1e15:.2f} fs (given) '
                               f'({(delays[-1]-delays[0])/dt:.3g} steps)')
 
+        mat = self._bundle(p)
+        tabs = (_kernel.T_REDUCED_TABLE, _kernel.ME_REDUCED_TABLE,
+                _kernel.ME2_REDUCED_TABLE,
+                np.zeros(1), np.zeros(1), np.zeros(1))   # no coupled tables
+
         def step(mm, n_steps, step_dt, t_now):
-            _kernel.run_llg(mm, n_steps, step_dt, t_now, delays, temp_e,
-                            temp_p, H_ext, p['gamma'], p['alpha'], p['R'],
-                            p['Tc'], p['aniso'], p['aniso_exp'],
-                            p['aniso_kind'], p['aniso_coeff'], p['m_sat'],
-                            p['A_exch'], p['thickness'], p['J_inter'],
-                            p['me_coeff'], p['me_q'], eta)
+            _kernel.run_spin(_kernel.LLG, self._long_mode, mm, n_steps,
+                             step_dt, t_now, delays, temp_e, temp_p, eta,
+                             H_ext, mat, tabs)
 
         out = self._integrate(m, delays, dt, step)
         return self._finish(out, S, t1)
@@ -559,15 +651,14 @@ class LLBNumba(_NumbaMagnetization):
             self.disp_message(f'LLB time step: {dt*1e15:.2f} fs (given) '
                               f'({(delays[-1]-delays[0])/dt:.3g} steps)')
 
+        mat = self._bundle(p)
+        tabs = (_kernel.T_REDUCED_TABLE, _kernel.ME_REDUCED_TABLE,
+                _kernel.ME2_REDUCED_TABLE, Tc_tab, mA_tab, mB_tab)
+
         def step(mm, n_steps, step_dt, t_now):
-            _kernel.run_llb(mm, n_steps, step_dt, t_now, delays, temp, H_ext,
-                            p['gamma'], p['lam'], p['Tc'], p['mu_at'],
-                            p['aniso'], p['aniso_exp'], p['aniso_kind'],
-                            p['aniso_coeff'], p['m_sat'], p['A_exch'],
-                            p['thickness'], p['J_inter'], p['me_coeff'],
-                            p['me_q'], eta, _kernel.T_REDUCED_TABLE,
-                            _kernel.ME2_REDUCED_TABLE, p['J0_AB'],
-                            Tc_tab, mA_tab, mB_tab)
+            _kernel.run_spin(_kernel.LLB, _kernel.LONG_NONE, mm, n_steps,
+                             step_dt, t_now, delays, temp, temp, eta,
+                             H_ext, mat, tabs)
 
         out = self._integrate(m, delays, dt, step)
         return self._finish(out, S, t1)

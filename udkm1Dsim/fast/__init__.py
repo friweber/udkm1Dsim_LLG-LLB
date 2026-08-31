@@ -3,12 +3,23 @@
 This subpackage is the arithmetic and nothing else. It holds the solvers that
 replace the toolbox's inner loops:
 
-    heat      -- finite-volume heat diffusion for K coupled subsystems,
-                 forward/backward Euler and Crank-Nicolson, plus the M3TM
+    heat      -- finite-volume heat diffusion for K coupled subsystems, on
+                 the theta method (backward Euler / Crank-Nicolson)
     phonons   -- linear-chain acoustics, velocity Verlet, with a discrete PML
     xrays     -- the dynamical-diffraction product down a strained stack
+    tables    -- turns the toolbox's lambdified material properties into
+                 interpolation tables, without recognising their form
+    mean_field-- equilibrium magnetisation: Brillouin (Langevin at large S),
+                 the reduced-temperature tables and the coupled two-sublattice
+                 solve
+    magnetization -- LLG and LLB spin dynamics on one RK4 driver
     bridge    -- reads a udkm1Dsim Structure into the plain arrays the kernels
-                 take, by probing its lambdified properties numerically
+                 take
+
+`heat_backup` and `bridge_backup` are the pre-rewrite kernel and bridge, kept
+frozen as a matched pair so the two solvers can be differenced and so scripts
+written against the old API keep running. They are deliberately NOT imported
+here: they are an archive, not part of the package's surface.
 
 THE ONE RULE: nothing in here imports udkm1Dsim.
 
@@ -26,9 +37,9 @@ kernels are no longer independent of the toolbox.
 
 import sys as _sys
 
-from . import bridge, heat, phonons, xrays  # noqa: F401
+from . import bridge, heat, mean_field, phonons, tables, xrays  # noqa: F401
 
-__all__ = ['heat', 'phonons', 'xrays', 'bridge']
+__all__ = ['heat', 'phonons', 'xrays', 'tables', 'mean_field', 'bridge']
 
 
 def _assert_pure():

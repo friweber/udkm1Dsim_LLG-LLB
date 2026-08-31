@@ -10,23 +10,31 @@ Everything except the integrator is inherited: caching and hashing, the
 ``excitation`` setter and its multi-pulse bookkeeping, the boundary
 conditions, and -- importantly -- the multilayer absorption profile. The
 material files stay the single source of truth for both routes, because this
-class re-reads the very same Structure rather than restating anything.
+class re-reads the very same Structure rather than restating anything. The
+cache key does include which integrator produced a result, so switching
+solvers re-runs rather than serving the other one's answer.
 
 WHAT IS ACTUALLY REPLACED. ``Heat`` builds a right-hand side and hands it to
 ``solve_ivp`` with Radau. This class instead flattens the Structure into plain
 arrays (:mod:`udkm1Dsim.fast.bridge`) and marches a Crank-Nicolson
-finite-volume kernel (:mod:`udkm1Dsim.fast.heat`). Only ``calc_temp_map`` is
-overridden; ``get_temp_map`` above it is untouched, so a cached result from
-either route loads identically.
+finite-volume kernel (:mod:`udkm1Dsim.fast.heat`). Only ``calc_temp_map`` and the cache key are
+overridden; ``get_temp_map`` above them is untouched.
 
-FACE CONDUCTIVITY IS A PROPERTY OF THE SAMPLE, NOT A SETTING. The default
-``face_mode=HARMONIC`` takes the width-weighted harmonic mean of the two
-neighbouring conductivities, which is the correct flux-continuous face value.
-``DOWNWIND`` reproduces udkm1Dsim's own convention -- kappa taken from the
-higher-index neighbour -- and exists to compare the two. That convention is
-wrong when an insulator sits *above* a metal: glass has no electronic
-conductivity and no electron heat capacity, so a downwind face pours hot metal
-electrons into a cell that cannot store them.
+NO SWITCHES. Face conductivity is a property of the sample, not a setting: the
+width-weighted harmonic mean is the correct flux-continuous face value and is
+what this class uses, always. udkm1Dsim's own convention -- kappa taken from
+the higher-index neighbour -- is wrong when an insulator sits above a metal,
+because glass has no electronic conductivity and no electron heat capacity, so
+a downwind face pours hot metal electrons into a cell that cannot store them.
+It survives in the kernel only so the upstream comparison can be demonstrated,
+and is not reachable from here.
+
+Nor is there a magnetic-heat-capacity knob. Koopmans' M3TM has no magnetic
+energy in its balance at all, and bolting c_s(m) onto the phonon bath was an
+ad-hoc repair charged to the wrong subsystem -- in an itinerant ferromagnet the
+exchange energy is electronic. This class runs the published model. For spin
+energetics, give the spins a real bath in the material file: a real heat
+capacity and a real coupling, which conserves energy by construction.
 """
 
 import numpy as np
@@ -34,7 +42,6 @@ import numpy as np
 from .heat import Heat
 from ._progress import progress
 from ..fast import bridge
-from ..fast import heat as _kernel
 
 __all__ = ['HeatNumba']
 
@@ -51,30 +58,28 @@ class HeatNumba(Heat):
             resolve the pulse finely and the tail coarsely.
         n_picard (int): Picard iterations per step for the nonlinearity in
             c(T) and kappa(T). Default 2.
-        face_mode (int): ``HARMONIC`` (default) or ``DOWNWIND``; see the module
-            docstring.
-        cs_scale (float): weight of the magnetic heat capacity c_s(m) added to
-            the phonon bath in an M3TM sample. 0 (default) reproduces the
-            material file exactly; 1 repairs the capacity the M3TM omits.
-        m_tab, cs_m_tab (ndarray): uniform m grid and c_s(m) sampled on it,
-            required only when ``cs_scale > 0``.
-
         plus every keyword :class:`Heat` accepts (``heat_diffusion``,
         ``save_data``, ``cache_dir``, ``disp_messages``, ``progress_bar``, ...).
     """
 
-    # re-exported so callers need not reach into udkm1Dsim.fast
-    HARMONIC = _kernel.HARMONIC
-    DOWNWIND = _kernel.DOWNWIND
-
     def __init__(self, S, force_recalc, **kwargs):
         self.dt = kwargs.pop('dt', 'auto')
         self.n_picard = kwargs.pop('n_picard', 2)
-        self.face_mode = kwargs.pop('face_mode', _kernel.HARMONIC)
-        self.cs_scale = kwargs.pop('cs_scale', 0.0)
-        self.m_tab = kwargs.pop('m_tab', None)
-        self.cs_m_tab = kwargs.pop('cs_m_tab', None)
         super().__init__(S, force_recalc, **kwargs)
+
+    def get_hash(self, delays, init_temp, **kwargs):
+        """Include the solver's own parameters in the cache key.
+
+        Two things would otherwise collide. The step size and Picard count
+        change the answer but are invisible to the parent's hash; and so does
+        the INTEGRATOR itself -- a Heat (Radau) result and a HeatNumba result
+        for the same sample and excitation hashed identically, so whichever ran
+        first was served to whichever asked second. They agree to ~0.2% of the
+        temperature excursion, not exactly, so sharing a cache between them was
+        never right.
+        """
+        return super().get_hash(delays, init_temp, solver='numba-theta',
+                                dt=self.dt, n_picard=self.n_picard, **kwargs)
 
     def __str__(self):
         class_str = 'Numba Crank-Nicolson heat solver\n'
@@ -103,11 +108,8 @@ class HeatNumba(Heat):
         with progress(len(np.atleast_1d(delays)), '_temp_map_',
                       self.progress_bar) as on_step:
             temp_map = bridge.get_temp_map(
-                self, delays, init_temp,
-                dt=self.dt, n_picard=self.n_picard, face_mode=self.face_mode,
-                m_tab=self.m_tab, cs_m_tab=self.cs_m_tab,
-                cs_scale=self.cs_scale, verbose=self.disp_messages,
-                on_step=on_step)
+                self, delays, init_temp, dt=self.dt, n_picard=self.n_picard,
+                verbose=self.disp_messages, on_step=on_step)
 
         # The toolbox defines delta_temp_map by prepending the initial
         # temperature, differencing, then dropping the prepended row -- so the

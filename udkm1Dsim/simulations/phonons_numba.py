@@ -71,6 +71,21 @@ class PhononNumba(PhononNum):
         self.dt = kwargs.pop('dt', None)
         super().__init__(S, force_recalc, **kwargs)
 
+    def get_hash(self, delays, temp_map, delta_temp_map, **kwargs):
+        """Include the solver's own parameters in the cache key.
+
+        The parent hashes the delays, the temperature maps and the structure,
+        which is everything that identifies a result for PhononNum -- but not
+        n_pml, the PML strength, the safety factor or a fixed dt, all of which
+        change the answer here. Without this, a cached run with no absorber
+        would be handed back for a run that asked for sixty cells of one, and
+        the only symptom would be an echo that should not be there.
+        """
+        return super().get_hash(delays, temp_map, delta_temp_map,
+                                n_pml=self.n_pml,
+                                pml_strength=self.pml_strength,
+                                safety=self.safety, dt=self.dt, **kwargs)
+
     def __str__(self):
         class_str = 'Numba velocity-Verlet phonon solver\n'
         class_str += super().__str__()
