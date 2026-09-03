@@ -31,13 +31,13 @@ from time import time
 
 import numpy as np
 import pint
-from scipy.integrate import solve_ivp
 from scipy.interpolate import RectBivariateSpline
 from scipy.optimize import brentq
-from tqdm.auto import tqdm
 
-from ..helpers import finderb, make_hash_md5, multi_gauss
+from ..helpers import finderb, make_hash_md5
 from ..structures.layers import Layer
+from .kernels import HAS_NUMBA
+from .kernels.functions import is_vector_property
 from .simulation import Simulation
 
 u = pint.get_application_registry()
@@ -62,6 +62,8 @@ class Heat(Simulation):
             calculations.
         intp_at_interface (int): number of additional spacial points at the
             interface of each layer.
+        backend (str): backend for the heat diffusion calculations, either
+            ``scipy`` or ``numba``.
 
     Attributes:
         S (Structure): sample structure to calculate simulations on.
@@ -75,6 +77,12 @@ class Heat(Simulation):
             calculations.
         intp_at_interface (int): number of additional spacial points at the
             interface of each layer.
+        backend (str): backend for the heat diffusion calculations, either
+            ``scipy`` or ``numba``. The ``numba`` backend requires the
+            optional ``numba`` package and falls back to ``scipy`` if it is
+            not installed. Both backends must yield the same results, hence
+            the backend is not part of the hash of the simulation.
+        backends (list[str]): description of available backends.
         excitation (dict{ndarray[float, Quantity]}): excitation parameters
             fluence, delay_pump, pulse_width, wavelength, theta, polarization,
             multilayer_absorption, backside
@@ -99,6 +107,8 @@ class Heat(Simulation):
         super().__init__(S, force_recalc, **kwargs)
         self.heat_diffusion = kwargs.get('heat_diffusion', False)
         self.intp_at_interface = kwargs.get('intp_at_interface', 11)
+        self.backends = ['scipy', 'numba']
+        self.backend = kwargs.get('backend', 'scipy')
         self._excitation = {'fluence': [], 'delay_pump': [0], 'pulse_width': [0],
                             'wavelength': 800e-9, 'theta': np.pi/2,
                             'polarization': 'p',
@@ -137,6 +147,7 @@ class Heat(Simulation):
                   ['excitation multilayer absorption', self.excitation['multilayer_absorption']],
                   ['excitation backside', self.excitation['backside']],
                   ['heat diffusion', self.heat_diffusion],
+                  ['backend', self.backend],
                   ['interpolate at interfaces', self.intp_at_interface],
                   ['distances', 'no distance mesh is set for heat diffusion calculations'
                    if self.distances.size == 0 else
@@ -968,6 +979,13 @@ class Heat(Simulation):
         parameter :math:`G_i(T_1,...,T_N)` of the individual layers.
         The index :math:`i` refers to the :math:`i`-th subsystem.
 
+        All quantities that do not depend on the temperature are prepared here
+        and are identical for all backends. The actual evaluation of the
+        right-hand side and the time integration are done by the kernel of the
+        selected ``backend``, either
+        :func:`~udkm1Dsim.simulations.kernels.heat_scipy.solve` or
+        :func:`~udkm1Dsim.simulations.kernels.heat_numba.solve`.
+
         Args:
             init_temp (float, Quantity, ndarray[float, Quantity]): initial
                 temperature scalar or array [K].
@@ -982,61 +1000,57 @@ class Heat(Simulation):
 
         """
         t1 = time()
-        M = len(delays)
-        K = self.S.num_sub_systems
         backside = self._excitation['backside']
         init_temp = self.check_initial_temperature(init_temp, distances)
         d_start, _, _ = self.S.get_distances_of_layers(False)
 
-        d_distances = np.diff(distances)
-        N = len(distances)
         if np.any(fluence):
             dAdz = self.get_absorption_profile(distances=distances,
                                                backside=backside)
         else:
             dAdz = np.zeros_like(distances)
 
-        if self.progress_bar:  # with tqdm progressbar
-            pbar = tqdm()
-            pbar.set_description(f'Delay = {delays[0]*1e12:.3f} ps')
-            state = [delays[0], abs(delays[-1]-delays[0])/100]
-        else:  # without progressbar
-            pbar = None
-            state = None
-
+        # indices of the actual layers in respect to the spatial grid
         indices = finderb(distances, d_start)
         densities = self.S.get_layer_property_vector('_density')
-        # solve pdepe with method-of-lines
-        sol = solve_ivp(
-            Heat.odefunc,
-            [delays[0], delays[-1]],
-            np.reshape(init_temp, K*N, order='F'),
-            args=(N,
-                  K,
-                  d_distances,
-                  d_start,
-                  self.S.get_layer_property_vector('therm_cond'),
-                  self.S.get_layer_property_vector('heat_capacity'),
-                  self.S.get_layer_property_vector('sub_system_coupling'),
-                  densities[indices],
-                  indices,
-                  dAdz,
-                  fluence,
-                  delay_pump,
-                  pulse_width,
-                  self._boundary_conditions['top_type'],
-                  self._boundary_conditions['top_value'],
-                  self._boundary_conditions['bottom_type'],
-                  self._boundary_conditions['bottom_value'],
-                  pbar, state),
-            t_eval=delays,
-            **self.ode_options)
 
-        if pbar is not None:  # close tqdm progressbar if used
-            pbar.close()
-        temp_map = sol.y.T
+        # assemble the temperature-dependent material parameters of all
+        # layers - this is identical for all backends
+        therm_conds = self.S.get_layer_property_vector('therm_cond',
+                                                       backend=self.backend)
+        heat_capacities = self.S.get_layer_property_vector('heat_capacity',
+                                                           backend=self.backend)
+        sub_system_coupling = self.S.get_layer_property_vector('sub_system_coupling',
+                                                               backend=self.backend)
+        # whether a thermal conductivity function must be called with the
+        # temperature vector of all sub-systems or with a scalar temperature
+        # is known from its string representation and is therefore determined
+        # only once here and not on every call of the right-hand side
+        therm_cond_vector = [[is_vector_property(raw) for raw in raws]
+                             for raws in self.S.get_layer_property_vector('therm_cond_str')]
 
-        temp_map = np.array(temp_map).reshape([M, N, K], order='F')
+        if self.backend == 'numba':
+            from .kernels import heat_numba as kernel
+        else:
+            from .kernels import heat_scipy as kernel
+
+        temp_map = kernel.solve(init_temp,
+                                distances,
+                                delays,
+                                delay_pump,
+                                pulse_width,
+                                fluence,
+                                therm_conds,
+                                therm_cond_vector,
+                                heat_capacities,
+                                sub_system_coupling,
+                                densities[indices],
+                                indices,
+                                dAdz,
+                                self._boundary_conditions,
+                                self.ode_options,
+                                self.progress_bar)
+
         if np.any(fluence):
             self.disp_message(f'Elapsed time for _heat_diffusion_ with {len(fluence):d} '
                               f'excitation(s): {time()-t1:f} s')
@@ -1143,122 +1157,18 @@ class Heat(Simulation):
 
         return energy_flux_map
 
-    @staticmethod
-    def odefunc(t, u, N, K, d_x_grid, x, thermal_conds, heat_capacities,
-                sub_system_coupling, densities, indices, dAdz, fluence,
-                delay_pump, pulse_length, bc_top_type, bc_top_value,
-                bc_bottom_type, bc_bottom_value, pbar, state):
-        """odefunc
+    @property
+    def backend(self):
+        return self._backend
 
-        Ordinary differential equation that is solved for 1D heat diffusion.
-
-        Args:
-            t (ndarray[float]): internal time steps of the ode solver.
-            u (ndarray[float]): internal variable of the ode solver.
-            N (int): number of spatial grid points.
-            K (int): number of sub-systems.
-            d_x_grid (ndarray[float]): derivative of spatial grid.
-            x (ndarray[float]): start point of actual layers.
-            thermal_conds (ndarray[@lambda]): T-dependent thermal conductivity
-                function handles.
-            heat_capacities (ndarray[@lambda]): T-dependent heat capacity
-                function handles.
-            sub_system_coupling (ndarray[@lambda]): T-dependent sub-system
-                coupling.
-            densities (ndarray[float]): density of layers.
-            indices (ndarray[int]): indices of actual layers in respect to
-                interpolated spatial grid.
-            dAdz (ndarray[float]): differential absorption profile.
-            fluence (ndarray[float]): excitation fluences.
-            delay_pump (ndarray[float]): delay of excitations.
-            pulse_length (ndarray[float]): pulse widths of excitations.
-            bc_top_type (int): top boundary type.
-            bc_top_value (ndarray[float]): top boundary value.
-            bc_bottom_type (int): bottom boundary type.
-            bc_bottom_value (ndarray[float]): bottom boundary value.
-            pbar (tqdm): tqdm progressbar.
-            state (list[float]): state variables for progress bar.
-
-        Returns:
-            dudt (ndarray[float]): temporal derivative of internal variable.
-
-        """
-        # state is a list containing last updated time t:
-        # state = [last_t, dt]
-        # I used a list because its values can be carried between function
-        # calls throughout the ODE integration
-        if pbar is not None:
-            # set everything for the tqdm progressbar
-            last_t, dt = state
-            try:
-                n = int((float(np.asarray(t).item()) - last_t)/dt)
-            except ValueError:
-                n = 0
-
-            if n >= 1:
-                pbar.update(n)
-                pbar.set_description(f'Delay = {t*1e12:.3f} ps')
-                state[0] = t
-            elif n < 0:
-                state[0] = t
-
-        # reshape input temperature
-        u = np.array(u).reshape([N, K], order='F')
-        # initialize arrays
-        dudt = np.zeros([N, K])
-        ks = np.zeros([N, K])
-        cs = np.zeros([N, K])
-        rhos = densities
-
-        # calculate external source
-        source = np.zeros([N, K])
-        if np.any(fluence):
-            source[:, 0] = \
-                dAdz * multi_gauss(t, s=pulse_length, x0=delay_pump, A=fluence)
-
-        # calculate temperature-dependent parameters
-        for ii in range(N):
-            idx = indices[ii]
-            for iii in range(K):
-                try:
-                    # temperature argument should be scalar
-                    ks[ii, iii] = thermal_conds[idx][iii](u[ii, iii])
-                except (IndexError, TypeError):
-                    # temperature argument should be a vector
-                    ks[ii, iii] = thermal_conds[idx][iii](u[ii, :])
-
-                cs[ii, iii] = heat_capacities[idx][iii](u[ii, iii])
-                source[ii, iii] = source[ii, iii] + sub_system_coupling[idx][iii](u[ii, :])
-
-        # boundary conditions
-        if bc_top_type == 1:  # temperature
-            u[0, :] = bc_top_value
-        elif bc_top_type == 2:  # flux
-            dudt[0, :] = ((ks[0, :]*(u[1, :] - u[0, :])/d_x_grid[0]
-                           + bc_top_value)/d_x_grid[0]
-                          + source[0, :])/cs[0, :]/rhos[0]
-        else:  # isolator
-            dudt[0, :] = (ks[0, :]*(u[1, :] - u[0, :])/d_x_grid[0]**2
-                          + source[0, :])/cs[0, :]/rhos[0]
-
-        if bc_bottom_type == 1:  # temperature
-            u[-1, :] = bc_bottom_value
-        elif bc_bottom_type == 2:  # flux
-            dudt[-1, :] = ((bc_bottom_value
-                            - ks[-1, :]*(u[-1, :] - u[-2, :])/d_x_grid[-1])/d_x_grid[-1]
-                           + source[-1, :])/cs[-1, :]/rhos[-1]
-        else:  # isolator
-            dudt[-1, :] = (ks[-1, :]*(u[-1, :] - u[-2, :])/d_x_grid[-1]**2
-                           + source[-1, :])/cs[-1, :]/rhos[-1]
-
-        # calculate derivative
-        for ii in range(1, N-1):
-            dudt[ii, :] = ((
-                 ks[ii+1, :]*(u[ii+1, :] - u[ii, :])/(d_x_grid[ii])
-                 - ks[ii, :]*(u[ii, :] - u[ii-1, :])/(d_x_grid[ii-1]))
-                / ((d_x_grid[ii]+d_x_grid[ii-1])/2) + source[ii, :])/cs[ii, :]/rhos[ii]
-
-        return np.reshape(dudt, K*N, order='F')
+    @backend.setter
+    def backend(self, backend):
+        if backend not in self.backends:
+            raise ValueError('backend must be either \'scipy\' or \'numba\'!')
+        if backend == 'numba' and not HAS_NUMBA:
+            warnings.warn('numba is not installed - falling back to the scipy backend!')
+            backend = 'scipy'
+        self._backend = backend
 
     @property
     def excitation(self):

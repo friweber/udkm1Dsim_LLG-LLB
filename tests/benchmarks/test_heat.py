@@ -5,6 +5,7 @@ import pytest
 
 from udkm1Dsim import Heat, u
 from udkm1Dsim.helpers import finderb
+from udkm1Dsim.simulations.kernels import heat_scipy
 
 # fixtures
 
@@ -65,18 +66,20 @@ def test_odefunc(benchmark, heat):
 
     densities = heat.S.get_layer_property_vector('_density')
     init_temp = heat.check_initial_temperature(300, distances)
-    therm_conds = heat.S.get_layer_property_vector('therm_cond')
-    heat_capacities = heat.S.get_layer_property_vector('heat_capacity')
-    sub_system_couplings = heat.S.get_layer_property_vector('sub_system_coupling')
+    therm_conds = heat.S.get_layer_property_vector('therm_cond', backend='scipy')
+    therm_cond_vector = [[False]*K for _ in range(len(therm_conds))]
+    heat_capacities = heat.S.get_layer_property_vector('heat_capacity', backend='scipy')
+    sub_system_couplings = heat.S.get_layer_property_vector('sub_system_coupling',
+                                                            backend='scipy')
 
-    benchmark(Heat.odefunc,
+    benchmark(heat_scipy.odefunc,
               0,
               init_temp,
               N,
               K,
               d_distances,
-              d_start,
               therm_conds,
+              therm_cond_vector,
               heat_capacities,
               sub_system_couplings,
               densities[indices],

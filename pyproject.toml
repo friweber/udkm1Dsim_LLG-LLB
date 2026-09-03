@@ -38,6 +38,7 @@ lint = ["ruff"]
 
 [project.optional-dependencies]
 parallel = ["dask[distributed]>=2.6.0"]
+numba = ["numba"]
 docs = [
     "sphinx>=5.0",
     "ipykernel",

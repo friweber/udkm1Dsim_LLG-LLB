@@ -50,10 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - links to the API from the exmaples ([#185])
 - benchmark test via codspeed.io ([#188])
 - add example gallery view to docs via myst-sphinx-gallery ([#197])
+- `simulations.kernels` sub-package holding the backend-specific evaluators of
+  the right-hand side and of the temperature-dependent material properties
+  ([#205], [#206], [#207])
+- `Heat.backend` to select between the `scipy` and the `numba` kernel. The
+  `numba` kernel is not implemented yet and `numba` remains an optional
+  dependency, which is probed only in `simulations.kernels` ([#205])
 
 [#185]: https://github.com/dschick/udkm1Dsim/pull/185
 [#188]: https://github.com/dschick/udkm1Dsim/pull/188
 [#197]: https://github.com/dschick/udkm1Dsim/pull/197
+[#205]: https://github.com/dschick/udkm1Dsim/issues/205
+[#206]: https://github.com/dschick/udkm1Dsim/issues/206
+[#207]: https://github.com/dschick/udkm1Dsim/issues/207
 
 ### Changed
 
@@ -61,6 +70,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - restructured documentation ([#199])
 - use pyproject.toml instead of setup.py and use hatchling as build backend ([#210])
 - replace flake8 with ruff for linting and formatting ([#211])
+- `heat_capacity`, `therm_cond`, and `sub_system_coupling` of a `Layer` are
+  stored as a single `sympy` expression. Their string representation and their
+  function handle are derived from it on the fly. As the expressions are
+  canonical, the string representations - and hence the hash of the sample
+  structure for heat simulations - change for inputs that are not already in
+  canonical form ([#206])
+- `Structure.get_layer_property_vector` determines a property once per unique
+  layer instead of once per position of that layer in the structure and takes
+  an optional `backend` to compile the temperature-dependent properties
+  ([#206])
+- `Heat.odefunc` moved to `simulations.kernels.heat_scipy.odefunc`. Whether a
+  thermal conductivity has to be evaluated with a scalar temperature or with
+  the temperature vector of all sub-systems is now determined once per
+  property instead of on every call of the right-hand side ([#205])
 
 [#195]: https://github.com/dschick/udkm1Dsim/pull/195
 [#199]: https://github.com/dschick/udkm1Dsim/pull/199

@@ -5,6 +5,7 @@ import pytest
 from pint.testing import assert_allclose
 
 from udkm1Dsim import Heat, u
+from udkm1Dsim.simulations.kernels import HAS_NUMBA, heat_scipy
 
 # fixtures
 
@@ -25,6 +26,32 @@ def test_heat_str(heat):
 
 def test_get_hash(heat):
     heat.get_hash(np.r_[0:10:1], 300)
+
+
+def test_backend(heat):
+    assert heat.backend == 'scipy'
+
+    with pytest.raises(ValueError):
+        heat.backend = 'matlab'
+
+    heat.backend = 'numba'
+    if HAS_NUMBA:
+        assert heat.backend == 'numba'
+    else:
+        # without numba being installed the backend falls back to scipy
+        assert heat.backend == 'scipy'
+
+    heat.backend = 'scipy'
+    assert heat.backend == 'scipy'
+
+
+def test_get_hash_is_backend_independent(heat):
+    """both backends must yield the same results, hence cached results must
+    not be invalidated by a change of the backend"""
+    hash_scipy = heat.get_hash(np.r_[0:10:1], 300)
+    heat.backend = 'numba'
+    assert heat.get_hash(np.r_[0:10:1], 300) == hash_scipy
+    heat.backend = 'scipy'
 
 
 def test_check_initial_temperature(heat):
@@ -204,8 +231,8 @@ def test_ode_func(heat):
     N = 2
     K = 1
     d_x_grid = np.r_[0.5, 0.5]
-    x = np.r_[0:2]
     thermal_conds = [[lambda T: 1], [lambda T: 1]]
+    therm_cond_vector = [[False], [False]]
     heat_capacities = [[lambda T: 1], [lambda T: 1]]
     sub_system_coupling = [[lambda T: 1], [lambda T: 1]]
     densities = np.r_[1:3]
@@ -221,10 +248,10 @@ def test_ode_func(heat):
     pbar = None
     state = (0, 1)
 
-    heat.odefunc(t, u, N, K, d_x_grid, x, thermal_conds, heat_capacities,
-                 sub_system_coupling, densities, indices, dAdz, fluence,
-                 delay_pump, pulse_length, bc_top_type, bc_top_value,
-                 bc_bottom_type, bc_bottom_value, pbar, state)
+    heat_scipy.odefunc(t, u, N, K, d_x_grid, thermal_conds, therm_cond_vector,
+                       heat_capacities, sub_system_coupling, densities, indices,
+                       dAdz, fluence, delay_pump, pulse_length, bc_top_type,
+                       bc_top_value, bc_bottom_type, bc_bottom_value, pbar, state)
 
 
 def test_boundary_conditions(heat):
