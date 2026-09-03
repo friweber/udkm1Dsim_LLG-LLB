@@ -25,6 +25,7 @@ setup(
                       'matplotlib>=2.0.0'],
     extras_require={
         'parallel':  ['dask[distributed]>=2.6.0'],
+        'numba': ['numba'],
         'testing': ['flake8', 'pytest'],
     },
     license='MIT',

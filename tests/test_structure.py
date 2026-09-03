@@ -3,8 +3,10 @@
 
 from udkm1Dsim import u
 u.default_format = '~P'
+from udkm1Dsim import Layer
 import numpy as np
 from pint.testing import assert_allclose
+from unittest.mock import patch
 
 
 # tests
@@ -69,6 +71,44 @@ def test_get_layer_property_vector(structure):
     structure.get_layer_property_vector('_density')
     structure.get_layer_property_vector('heat_capacity')
     structure.get_layer_property_vector('spring_const')
+
+
+def test_get_layer_property_vector_per_unique_layer(structure):
+    """the property must be determined once per unique layer and not once per
+    position of that layer within the structure"""
+    counter = {'count': 0}
+    heat_capacity = Layer.heat_capacity
+
+    def counting_heat_capacity(self):
+        counter['count'] += 1
+        return heat_capacity.fget(self)
+
+    with patch.object(Layer, 'heat_capacity', property(counting_heat_capacity)):
+        prop = structure.get_layer_property_vector('heat_capacity')
+
+    assert len(prop) == structure.get_number_of_layers()
+    # a few additional accesses are required to determine the type of the
+    # property, but the number must not scale with the number of layers
+    assert counter['count'] <= structure.get_number_of_unique_layers() + 3
+    assert counter['count'] < structure.get_number_of_layers()
+
+    # each position must hold the very same property as the unique layer it
+    # refers to
+    handles = structure.get_layer_vectors()[2]
+    for i, handle in enumerate(handles):
+        assert prop[i] is handle.heat_capacity
+
+
+def test_get_layer_property_vector_backend(structure):
+    """with a backend the temperature-dependent properties are compiled but
+    must still evaluate to the same values"""
+    for name in ('therm_cond', 'heat_capacity', 'sub_system_coupling'):
+        stored = structure.get_layer_property_vector(name)
+        compiled = structure.get_layer_property_vector(name, backend='scipy')
+        assert len(compiled) == len(stored)
+        for entry_compiled, entry_stored in zip(compiled, stored):
+            for func_compiled, func_stored in zip(entry_compiled, entry_stored):
+                assert func_compiled(300.) == func_stored(300.)
 
 
 def test_get_layer_handle(structure):

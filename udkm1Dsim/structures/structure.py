@@ -29,6 +29,7 @@ __docformat__ = 'restructuredtext'
 from .layers import AmorphousLayer, UnitCell
 from .. import u, Q_
 from ..helpers import make_hash_md5, finderb
+from ..simulations.kernels.functions import compile_property
 import itertools
 import numpy as np
 
@@ -566,51 +567,72 @@ class Structure:
         else:
             return dist_interp, original_indicies
 
-    def get_layer_property_vector(self, property_name):
+    def get_layer_property_vector(self, property_name, backend=None):
         """get_layer_property_vector
 
         Returns a vector for a property of all layers in the
         structure. The property is determined by the propertyName and
         returns a scalar value or a function handle.
 
+        The property is determined only once per *unique* layer and is
+        afterwards distributed to all positions of that layer within the
+        structure, which is relevant for properties that are derived on the
+        fly, such as the temperature-dependent material parameters.
+
+        If a ``backend`` is given, the temperature-dependent material
+        parameters are not returned as they are stored but are compiled for
+        the according backend by
+        :func:`~udkm1Dsim.simulations.kernels.functions.compile_property`.
+
         Args:
             property_name (str): name of property to return as array
+            backend (str, optional): backend to compile temperature-dependent
+                material properties for, either ``scipy`` or ``numba``.
+                Defaults to None, in which case the properties are returned
+                as they are stored.
 
         Returns:
             prop (ndarray[float, @lambda]): array of a property for all layers
             in the structure.
 
         """
-        # get the Handle to all layers in the Structure
-        handles = self.get_layer_vectors()[2]
+        # get the unique layers and the index of each layer in the structure
+        # in respect to this list of unique layers
+        layers = self.get_unique_layers()
+        indices, _, handles = self.get_layer_vectors(layers)
+        indices = np.asarray(indices, dtype=int)
+        unique_layers = layers[1]
+        L = self.get_number_of_layers()
 
         if callable(getattr(handles[0], property_name)):
             # it's a function
-            prop = np.zeros([self.get_number_of_layers()])
-            for i in range(self.get_number_of_layers()):
-                prop[i] = getattr(handles[i], property_name)
+            values = [getattr(layer, property_name) for layer in unique_layers]
+            prop = np.zeros([L])
+            for i in range(L):
+                prop[i] = values[indices[i]]
         elif ((type(getattr(handles[0], property_name)) is list) or
                 (type(getattr(handles[0], property_name)) is str) or
                 (type(getattr(handles[0], property_name)) is dict)):
             # it's a list of functions or str
+            values = [self._get_layer_property(layer, property_name, backend)
+                      for layer in unique_layers]
             prop = []
-            for i in range(self.get_number_of_layers()):
-                # Prop = Prop + getattr(Handles[i],types)
-                prop.append(getattr(handles[i], property_name))
+            for i in range(L):
+                prop.append(values[indices[i]])
         elif type(getattr(handles[0], property_name)) is Q_:
             # its a pint quantity
             unit = getattr(handles[0], property_name).units
-            prop = np.empty([self.get_number_of_layers()])
-            for i in range(self.get_number_of_layers()):
-                prop[i] = getattr(handles[i], property_name).magnitude
+            values = [getattr(layer, property_name).magnitude for layer in unique_layers]
+            prop = np.empty([L])
+            for i in range(L):
+                prop[i] = values[indices[i]]
             prop *= unit
         else:
             # its a number or array
-            layers = self.get_unique_layers()
-            temp = np.zeros([len(layers[0]), 1])
+            values = [getattr(layer, property_name) for layer in unique_layers]
+            temp = np.zeros([len(unique_layers), 1])
             set_dtype = float
-            for i, layer in enumerate(layers[1]):
-                value = getattr(layer, property_name)
+            for i, value in enumerate(values):
                 if np.iscomplexobj(value):
                     set_dtype = np.complex128
                 try:
@@ -619,13 +641,13 @@ class Structure:
                     temp[i] = 1
             max_dim = int(np.max(temp))
             if max_dim > 1:
-                prop = np.empty([self.get_number_of_layers(), max_dim], dtype=set_dtype)
+                prop = np.empty([L, max_dim], dtype=set_dtype)
             else:
-                prop = np.empty([self.get_number_of_layers()], dtype=set_dtype)
+                prop = np.empty([L], dtype=set_dtype)
             del temp
             # traverse all layers
-            for i in range(self.get_number_of_layers()):
-                temp = getattr(handles[i], property_name)
+            for i in range(L):
+                temp = values[indices[i]]
                 if np.iscomplexobj(temp):
                     prop.dtype = np.complex128
                 if max_dim > 1:
@@ -634,6 +656,32 @@ class Structure:
                     prop[i] = np.asarray(temp).item()
 
         return prop
+
+    @staticmethod
+    def _get_layer_property(layer, property_name, backend=None):
+        """_get_layer_property
+
+        Returns the property of a single layer, which is either returned as it
+        is stored or, if a ``backend`` is given and the property has a string
+        representation, compiled for the according backend.
+
+        Args:
+            layer (AmorphousLayer, UnitCell): layer to get the property from.
+            property_name (str): name of property to return.
+            backend (str, optional): backend to compile temperature-dependent
+                material properties for, either ``scipy`` or ``numba``.
+                Defaults to None.
+
+        Returns:
+            prop (list[float, @lambda]): property of the layer.
+
+        """
+        if backend is None or not hasattr(layer, property_name + '_str'):
+            return getattr(layer, property_name)
+
+        raws = getattr(layer, property_name + '_str')
+        return [compile_property(raw, len(raws), use_numba=(backend == 'numba'))
+                for raw in raws]
 
     def get_numel_of_layer_property(self, property_name):
         """get_numel_of_layer_property

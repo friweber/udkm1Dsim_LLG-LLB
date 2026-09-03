@@ -30,10 +30,51 @@ from .atoms import Atom, AtomMixed
 from .. import u, Q_
 import numpy as np
 from inspect import isfunction
-from sympy import integrate, lambdify, symbols, symarray
+from sympy import integrate, lambdify, symbols, symarray, sympify
+from sympy.printing.str import sstr
 from tabulate import tabulate
 import scipy.constants as constants
 import warnings
+
+
+def expression_to_str(expression):
+    """expression_to_str
+
+    Returns the string representation of a sympy expression of a material
+    property. The precision of floats is not printed in full in order to
+    return e.g. ``10.0`` instead of ``10.0000000000000``.
+
+    Args:
+        expression (sympy.Expr): sympy expression of a material property.
+
+    Returns:
+        expression_str (str): string representation of the expression.
+
+    """
+    return sstr(expression, full_prec=False)
+
+
+def lambdify_expression(expression, k):
+    """lambdify_expression
+
+    Returns the function handle of a sympy expression of a material property.
+
+    Properties that depend on the temperatures of several sub-systems, which
+    are given by the symbols ``T_0``, ``T_1``, ..., are lambdified with a
+    ``symarray`` as argument, all others with the scalar symbol ``T``.
+
+    Args:
+        expression (sympy.Expr): sympy expression of a material property.
+        k (int): number of sub-systems.
+
+    Returns:
+        function (@lambda): function handle of the expression.
+
+    """
+    if any(str(symbol).startswith('T_') for symbol in expression.free_symbols):
+        return lambdify([symarray('T', k)], expression, modules='numpy')
+
+    return lambdify(symbols('T'), expression, modules='numpy')
 
 
 class Layer:
@@ -109,6 +150,11 @@ class Layer:
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
 
     """
+
+    # material properties that are not stored as attributes but are derived
+    # from the stored sympy expressions on the fly
+    derived_properties = ('therm_cond_str', 'heat_capacity_str',
+                          'sub_system_coupling_str')
 
     def __init__(self, id, name, **kwargs):
         self.id = id
@@ -254,6 +300,102 @@ class Layer:
 
         return output, output_strs
 
+    def check_input_expressions(self, inputs, change_num_sub_systems=True):
+        """check_input_expressions
+
+        Checks the input and creates a list of sympy expressions with T as
+        argument. Inputs can be strings, floats, ints, or pint quantities.
+
+        In contrast to ``check_input`` the parsing stops at the sympy
+        expression, which is the single canonical representation of a material
+        property. Both its string representation and its function handle are
+        derived from it on the fly by ``expression_to_str`` and
+        ``lambdify_expression``, respectively.
+
+        Args:
+            inputs (list[str, int, float, Quantity]): list of strings, int, floats,
+                or Pint quantities.
+            change_num_sub_systems (boolean, optional): wheather the number of
+                sub-systems should be changed. Defaults to True.
+
+        Returns:
+            output (list[sympy.Expr]): list of sympy expressions.
+
+        """
+        output = []
+        # if the input is not a list, we convert it to one
+        if not isinstance(inputs, list):
+            inputs = [inputs]
+        # update number of subsystems
+        K = self.num_sub_systems
+        k = len(inputs)
+        if k != K and change_num_sub_systems:
+            print('Number of subsystems changed from {:d} to {:d}.'.format(K, k))
+            self.num_sub_systems = k
+
+        # traverse each list element and convert it to a sympy expression
+        for input in inputs:
+            if isfunction(input):
+                raise ValueError('Please use string representation of function!')
+            elif isinstance(input, str):
+                try:
+                    # backwards compatibility for direct lambda definition
+                    if ':' in input:
+                        # strip lambda prefix
+                        input = input.split(':')[1]
+                    # backwards compatibility for []-indexing
+                    input = input.replace('[', '_').replace(']', '')
+                    output.append(sympify(input.strip()))
+                except Exception as e:
+                    print('String input for layer property ' + input + ' \
+                        cannot be converted to function handle!')
+                    print(e)
+            elif isinstance(input, (int, float)):
+                output.append(sympify(str(float(input))))
+            elif isinstance(input, object):
+                output.append(sympify(str(float(input.to_base_units().magnitude))))
+            else:
+                raise ValueError('Layer property input has to be a single or '
+                                 'list of numerics, Quantities, or function handle strings '
+                                 'which can be converted into a lambda function!')
+
+        return output
+
+    def get_lambdified_property(self, property_name):
+        """get_lambdified_property
+
+        Returns the function handles of a material property, which are
+        lambdified on the fly from the stored sympy expressions and are cached
+        afterwards, since the lambdification is rather expensive.
+
+        Args:
+            property_name (str): name of the material property.
+
+        Returns:
+            functions (list[@lambda]): function handles of the material
+            property.
+
+        """
+        cache = self.__dict__.setdefault('_lambdified', {})
+        if property_name not in cache:
+            expressions = getattr(self, '_' + property_name + '_exp')
+            cache[property_name] = [lambdify_expression(expression, len(expressions))
+                                    for expression in expressions]
+
+        return cache[property_name]
+
+    def clear_lambdified_property(self, property_name):
+        """clear_lambdified_property
+
+        Removes the cached function handles of a material property, which is
+        required whenever the according sympy expressions have changed.
+
+        Args:
+            property_name (str): name of the material property.
+
+        """
+        self.__dict__.setdefault('_lambdified', {}).pop(property_name, None)
+
     def get_property_dict(self, **kwargs):
         """get_property_dict
 
@@ -297,6 +439,11 @@ class Layer:
             else:
                 S = dict((key, value) for key, value in attrs.items()
                          if key in properties_by_types[t])
+                # the string representations of the temperature-dependent
+                # material properties are not stored as attributes but are
+                # derived from the sympy expressions on the fly
+                S.update(dict((key, getattr(self, key)) for key in properties_by_types[t]
+                              if key in self.derived_properties))
                 R.update(S)
 
         return R
@@ -467,12 +614,23 @@ class Layer:
 
     @heat_capacity.setter
     def heat_capacity(self, heat_capacity):
-        # (re)calculate the integrated heat capacity
-        self._heat_capacity, self.heat_capacity_str = self.check_input(heat_capacity)
+        # the sympy expressions are the only stored representation
+        self._heat_capacity_exp = self.check_input_expressions(heat_capacity)
+        self.clear_lambdified_property('heat_capacity')
         # delete last anti-derivative
         self._int_heat_capacity = None
         # recalculate the anti-derivative
         self.int_heat_capacity
+
+    @property
+    def _heat_capacity(self):
+        """On-the-fly lambdified function handles of the heat capacity."""
+        return self.get_lambdified_property('heat_capacity')
+
+    @property
+    def heat_capacity_str(self):
+        """On-the-fly string representation of the heat capacity."""
+        return [expression_to_str(expression) for expression in self._heat_capacity_exp]
 
     @property
     def therm_cond(self):
@@ -480,7 +638,19 @@ class Layer:
 
     @therm_cond.setter
     def therm_cond(self, therm_cond):
-        self._therm_cond, self.therm_cond_str = self.check_input(therm_cond)
+        # the sympy expressions are the only stored representation
+        self._therm_cond_exp = self.check_input_expressions(therm_cond)
+        self.clear_lambdified_property('therm_cond')
+
+    @property
+    def _therm_cond(self):
+        """On-the-fly lambdified function handles of the thermal conductivity."""
+        return self.get_lambdified_property('therm_cond')
+
+    @property
+    def therm_cond_str(self):
+        """On-the-fly string representation of the thermal conductivity."""
+        return [expression_to_str(expression) for expression in self._therm_cond_exp]
 
     @property
     def int_heat_capacity(self):
@@ -491,10 +661,10 @@ class Layer:
             self.int_heat_capacity_str = []
             T = symbols('T')
             try:
-                for hcs in self.heat_capacity_str:
-                    integral = integrate(hcs, T)
+                for hce in self._heat_capacity_exp:
+                    integral = integrate(hce, T)
                     self._int_heat_capacity.append(lambdify(T, integral, modules='numpy'))
-                    self.int_heat_capacity_str.append(str(integral))
+                    self.int_heat_capacity_str.append(expression_to_str(integral))
             except Exception:
                 warnings.warn('\nThe sympy integration of the heat capacity did not work. '
                               'It is only required for\n'
@@ -565,8 +735,20 @@ class Layer:
 
     @sub_system_coupling.setter
     def sub_system_coupling(self, sub_system_coupling):
-        self._sub_system_coupling, self.sub_system_coupling_str = \
-            self.check_input(sub_system_coupling)
+        # the sympy expressions are the only stored representation
+        self._sub_system_coupling_exp = self.check_input_expressions(sub_system_coupling)
+        self.clear_lambdified_property('sub_system_coupling')
+
+    @property
+    def _sub_system_coupling(self):
+        """On-the-fly lambdified function handles of the sub-system coupling."""
+        return self.get_lambdified_property('sub_system_coupling')
+
+    @property
+    def sub_system_coupling_str(self):
+        """On-the-fly string representation of the sub-system coupling."""
+        return [expression_to_str(expression)
+                for expression in self._sub_system_coupling_exp]
 
     @property
     def eff_spin(self):
