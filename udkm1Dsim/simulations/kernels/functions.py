@@ -77,6 +77,13 @@ def compile_property(raw_lambda_str, k, use_numba=False):
     sub-systems of a single spatial grid point for vector properties. Use
     ``is_vector_property`` to distinguish both cases.
 
+    Note that both backends do not accept the same set of expressions. Without
+    ``numba`` any expression that ``sympy`` can print is compiled, while
+    ``numba`` additionally requires the result to be compilable in its nopython
+    mode. A property that is rejected only by ``numba`` is therefore usually
+    fixed by running the simulation with ``backend = 'scipy'`` rather than by
+    rewriting the material property.
+
     Args:
         raw_lambda_str (str): string representation of the material property.
         k (int): number of sub-systems.

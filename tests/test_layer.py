@@ -83,6 +83,15 @@ def test_layer_heat_capacity(layer):
     assert layer.heat_capacity[0](300) == 10
 
 
+def test_layer_bad_property_string_raises(layer):
+    """a property that cannot be parsed must name itself and its layer instead
+    of being silently swallowed"""
+    with pytest.raises(ValueError, match='cannot be converted into a sympy expression'):
+        layer.heat_capacity = '455.2 +* 0.112*T'
+    # restore the fixture for the remaining tests
+    layer.heat_capacity = 10*(u.J/u.kg/u.K)
+
+
 def test_layer_heat_capacity_str(layer):
     assert layer.heat_capacity_str[0] == '10.0'
 
