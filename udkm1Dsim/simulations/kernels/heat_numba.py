@@ -45,6 +45,22 @@ The real kernel has to fulfil the following contract:
 * The time integration stays ``scipy.integrate.solve_ivp`` with the options
   from ``ode_options`` - only the evaluation of the right-hand side differs
   from the ``scipy`` backend.
+* The material properties are evaluated by calling those compiled functions.
+  They are deliberately *not* sampled onto lookup tables: a table costs memory
+  that grows with the number of sub-systems and it only reproduces the
+  expressions it was built for, whereas the single ``sympy`` expression per
+  property stays the one source of truth and supports whatever a user writes
+  in a material file.
+
+Note that ``numba`` does not accept a list of dispatchers as an argument of a
+nopython function, which is the reason why passing the compiled properties
+into the kernel is not as straightforward as it looks. The route that keeps
+the expressions as the source of truth is to source-generate *one* fused
+right-hand side per sample structure - the per-cell property evaluation
+written out from the ``sympy`` expressions and compiled as a whole, in the
+same way as ``kernels.functions.compile_property`` already generates the
+source of a single vector property - instead of handing individual function
+objects to a compiled kernel.
 
 """
 
