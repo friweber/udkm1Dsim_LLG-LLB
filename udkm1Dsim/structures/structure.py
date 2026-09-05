@@ -680,8 +680,17 @@ class Structure:
             return getattr(layer, property_name)
 
         raws = getattr(layer, property_name + '_str')
-        return [compile_property(raw, len(raws), use_numba=(backend == 'numba'))
-                for raw in raws]
+        try:
+            return [compile_property(raw, len(raws), use_numba=(backend == 'numba'))
+                    for raw in raws]
+        except Exception as e:
+            # properties are compiled while the simulation is set up, so that
+            # parsing errors are reported before any time integration starts.
+            # numba compiles its functions lazily, hence a numba typing error
+            # only surfaces on the first evaluation of the right-hand side.
+            raise ValueError('The property _{:s}_ of layer _{:s}_ cannot be compiled for '
+                             'the _{:s}_ backend!'.format(
+                                 property_name, layer.id, backend)) from e
 
     def get_numel_of_layer_property(self, property_name):
         """get_numel_of_layer_property

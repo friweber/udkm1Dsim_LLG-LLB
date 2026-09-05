@@ -347,9 +347,11 @@ class Layer:
                     input = input.replace('[', '_').replace(']', '')
                     output.append(sympify(input.strip()))
                 except Exception as e:
-                    print('String input for layer property ' + input + ' \
-                        cannot be converted to function handle!')
-                    print(e)
+                    # do not swallow the error: a partially filled list would
+                    # only fail later on, with no hint at the actual cause
+                    raise ValueError('The string input _{:s}_ of layer _{:s}_ cannot be '
+                                     'converted into a sympy expression!'.format(
+                                         input.strip(), self.id)) from e
             elif isinstance(input, (int, float)):
                 output.append(sympify(str(float(input))))
             elif isinstance(input, object):

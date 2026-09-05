@@ -5,6 +5,8 @@ from udkm1Dsim import u
 u.default_format = '~P'
 from udkm1Dsim import Layer
 import numpy as np
+import pytest
+import sympy
 from pint.testing import assert_allclose
 from unittest.mock import patch
 
@@ -97,6 +99,23 @@ def test_get_layer_property_vector_per_unique_layer(structure):
     handles = structure.get_layer_vectors()[2]
     for i, handle in enumerate(handles):
         assert prop[i] is handle.heat_capacity
+
+
+def test_get_layer_property_vector_backend_error(structure, amorphous_layer_oxygen):
+    """a property that cannot be compiled must name the layer, the property and
+    the backend, and it must fail while the properties are assembled, i.e.
+    before any time integration has started"""
+    layer = amorphous_layer_oxygen
+    expressions = layer._heat_capacity_exp
+    # an expression whose string representation cannot be parsed back
+    layer._heat_capacity_exp = [sympy.Symbol('a b c')]
+    layer.clear_lambdified_property('heat_capacity')
+    try:
+        with pytest.raises(ValueError, match='cannot be compiled'):
+            structure.get_layer_property_vector('heat_capacity', backend='scipy')
+    finally:
+        layer._heat_capacity_exp = expressions
+        layer.clear_lambdified_property('heat_capacity')
 
 
 def test_get_layer_property_vector_backend(structure):

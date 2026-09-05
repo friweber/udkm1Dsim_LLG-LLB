@@ -40,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   layer instead of once per position of that layer in the structure and takes
   an optional `backend` to compile the temperature-dependent properties
   ([#206])
+- a material property string that cannot be converted into a `sympy` expression
+  now raises a `ValueError` naming the layer and the string, instead of being
+  printed and swallowed, which left the layer with fewer sub-systems than
+  requested ([#206])
+- a property that cannot be compiled for the selected backend raises a
+  `ValueError` naming the layer, the property and the backend ([#205])
 - `Heat.odefunc` moved to `simulations.kernels.heat_scipy.odefunc`. Whether a
   thermal conductivity has to be evaluated with a scalar temperature or with
   the temperature vector of all sub-systems is now determined once per
