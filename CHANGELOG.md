@@ -56,6 +56,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Heat.backend` to select between the `scipy` and the `numba` kernel. The
   `numba` kernel is not implemented yet and `numba` remains an optional
   dependency, which is probed only in `simulations.kernels` ([#205])
+- `LLG` and `iLLG` magnetization simulations solving the Landau-Lifshitz-Gilbert
+  and the inertial Landau-Lifshitz-Gilbert equation for a prescribed
+  magnetization norm, which is given directly as `mag_norm_map`, taken from a
+  sub-system of the `temp_map` (`norm_sub_system`, e.g. from a microscopic
+  three-temperature model) or derived from the `temp_map` by the mean-field
+  model
+- `Magnetization.backend` to select between the `scipy` and the `numba` kernel
+  of the magnetization dynamics. The `numba` kernel integrates with an adaptive
+  Dormand-Prince Runge-Kutta scheme in nopython mode, an optional fixed-step
+  `rk4` is available through `Magnetization.backend_options`
+- magnetoelastic field from the `strain_map` for all magnetization models via
+  the new layer property `magnetoelastic_coupling`
+- new layer properties `gilbert_damping`, `inertial_time` and
+  `magnetoelastic_coupling`
+- `simulations.kernels.mean_field` with a vectorized solver of the mean-field
+  equilibrium magnetization
+- `Magnetization.temp_sub_system` to select the sub-system of the `temp_map`
+  that drives the mean-field magnetization
+- the external field `H_ext` of the magnetization simulations can be given per
+  delay as `Mx3` array
+- magnetic layers can carry several magnetic sublattices: the magnetic layer
+  properties accept one value per sublattice and the new `mf_exch_coupling`
+  matrix couples them ferro- or antiferromagnetically, so that `LLG`, `iLLG`
+  and `LLB` describe ferromagnets, ferrimagnets and antiferromagnets alike.
+  The `LLB` implements the multi-sublattice equation of Atxitia et al. (2012)
+  with the coupled mean-field equilibrium (`kernels.mean_field`), the
+  ordering temperature is derived from the exchange matrix, and the initial
+  sublattice directions come from the constituents of an `AtomMixed`
+- the `LLB` is the two-sublattice Landau-Lifshitz-Bloch equation in the form
+  of Raposo et al., Phys. Rev. B 105, 104432 (2022), quantum-generalized with
+  Brillouin functions: a finite `eff_spin` gives the quantum LLB of Nieves et
+  al. (2014) with e.g. the Ni equilibrium curve for `S = 1/2`, an infinite
+  `eff_spin` the classical LLB with the Langevin function of the atomistic
+  spin models. The equilibrium magnetization, damping parameters and
+  longitudinal susceptibilities are tabulated in temperature per layer by
+  `kernels.mean_field.equilibrium_tables`
+- `LLB.get_magnetization_map(..., exchange_relaxation=True)` adds the
+  exchange-relaxation torque of Raposo et al. (their Eq. (5)) between the two
+  sublattices of a layer with the new per-layer rate `Layer.exch_relax_rate`
+  and the per-sublattice `Layer.concentration` (defaulting to the fractions
+  of an `AtomMixed`), which reproduces the deterministic all-optical
+  switching of GdFeCo. The torque needs a fixed time step, which the `LLB`
+  selects automatically
+- `Magnetization.get_sublattice_magnetization_map` returning the
+  `M x L x P x 3` map of all sublattices; `get_magnetization_map` returns the
+  net magnetization weighted by the saturation magnetizations
+- fixed-step `rk4` integration for the `scipy` backend of the magnetization
+  simulations through `backend_options`, as for the `numba` backend
+- `PhononNum.backend` to select between the `scipy` and the new `numba`
+  kernel of the coherent phonon dynamics (`kernels.phonon_scipy`,
+  `kernels.phonon_numba`). As for the heat and magnetization simulations the
+  class only prepares the thermal stresses and material parameters, the
+  forces and the time integration live in the kernels; the `numba` kernel
+  integrates with an adaptive Dormand-Prince scheme or a fixed-step `rk4`
+  through `PhononNum.backend_options`
+- the magnetization kernels are organized by physics: one function per field
+  term and one right-hand side per model (`llg_rhs`, `illg_rhs`, `llb_rhs`)
+  in both backends, with the material parameters and the time-dependent
+  inputs passed as named tuples (`MagneticParameters`, `Inputs`)
+- magnetization examples: the LLG with the norm from the adiabatic limit of the
+  electron, phonon or spin temperature of a three-temperature model and from
+  the microscopic three-temperature model, including its equivalence to the
+  quantum LLB for S = 1/2; standing spin waves in Bi:YIG with the LLB driven by
+  heat and strain; the inertial LLG nutation driven by the phonons of a Fe/Au
+  superlattice; and the all-optical switching of GdFeCo with the LLB including
+  the exchange relaxation
+- `helpers.convert_cartesian_to_polar` clips the argument of the arccos,
+  which could exceed one by rounding for vectors along z
 
 [#185]: https://github.com/dschick/udkm1Dsim/pull/185
 [#188]: https://github.com/dschick/udkm1Dsim/pull/188
@@ -90,6 +158,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   thermal conductivity has to be evaluated with a scalar temperature or with
   the temperature vector of all sub-systems is now determined once per
   property instead of on every call of the right-hand side ([#205])
+- the physics of the `LLB` moved from static methods into
+  `simulations.kernels.magnetization_scipy` and
+  `simulations.kernels.magnetization_numba`. The temperature, mean-field
+  magnetization, strain and external field are interpolated linearly in time
+  inside the right-hand side instead of being held constant between delays.
+  The mean-field magnetization is calculated from a table in the reduced
+  temperature instead of a root search per temperature
+- the magnetic hash of a `Layer` now covers the `aniso_exponent`, the atomic
+  magnetic moment, the magnetization and the new magnetic properties, and the
+  hash of a magnetization simulation includes its model, hence cached results
+  are recalculated
+- `simulations.kernels.heat_scipy.odefunc` evaluates the material properties
+  once per layer for all of its grid points and hands the implicit solvers the
+  sparsity pattern of the Jacobian, which lets them build the Jacobian with a
+  number of right-hand side evaluations that scales with the number of
+  sub-systems instead of with the number of unknowns. On a 70-layer
+  two-temperature stack with 120 delays the heat diffusion with the `scipy`
+  backend went from 3.4 s to 0.5 s with identical results, the `numba` backend
+  takes 0.1 s after its one-time compilation
+- `Heat.calc_temp_map` collects the results of the intervals in a list and
+  resamples them with a bilinear interpolation instead of a
+  `RectBivariateSpline`, `Heat.get_temperature_after_delta_excitation` solves
+  the temperature rise once per unique layer with a vectorized Newton
+  iteration, and `Heat.calc_energy_map` and `Heat.calc_energy_flux_map` are
+  vectorized over delays and positions
+- `helpers.finderb` uses `numpy.searchsorted`
+- the `numba` heat kernel derives its time step from the time scales of the
+  sub-system coupling and of the pump pulse if `max_step` is not set. One
+  Crank-Nicolson step per delay was off by two percent in the phonon
+  temperature of an electron-phonon coupled metal, whose coupling time is only
+  tens of femtoseconds at room temperature. The explicit half of the source
+  and coupling terms now uses the heat capacity of the Picard midpoint as
+  well, which makes the scheme second order in time; with the automatic step
+  the kernel agrees with a converged `scipy` solution to a few 1e-3, the rest
+  being the harmonic face conductivity at material interfaces
 
 [#195]: https://github.com/dschick/udkm1Dsim/pull/195
 [#199]: https://github.com/dschick/udkm1Dsim/pull/199
@@ -106,6 +209,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - matplotlib.cm deprecation in Matplotlib 3.11 ([#794da43])
+- the exchange field of the `LLB` mixed the vector components of neighbouring
+  layers and had the wrong sign, pulling neighbours out of alignment
+- the bottom isolating boundary of the `scipy` heat diffusion kernel had the
+  wrong sign of the flux
+- `Magnetization.get_magnetization_map` rejected a valid `Nx3` initial
+  magnetization
+- magnetic layers separated by a non-magnetic spacer are no longer coupled by
+  the exchange field
+- the thermal field of the `LLB` above the Curie temperature multiplied the
+  whole bracket by the squared magnetization instead of only its second term,
+  as given by the documented formula of Atxitia et al.
+- `Heat.get_temperature_after_delta_excitation` returned a zero temperature
+  change, since the final and the initial temperature were the same array
+- the `scipy` heat kernel could step over a short pump pulse and lose almost
+  all of its energy when the delay grid before the excitation was coarse,
+  since the adaptive solver started the pulse interval where the source is
+  still zero - its `max_step` is now limited to a tenth of the pulse width
+  during excitations, as in the `numba` kernel
+- the implicit solvers of the `scipy` heat kernel failed with a singular
+  matrix for samples with a decoupled sub-system, e.g. the dummy electrons of
+  an insulator next to a metal, since the step factor of the internal finite
+  differences of `solve_ivp` grows without bound for zero Jacobian columns -
+  the kernel now provides its own sparse finite-difference Jacobian, which is
+  also several times faster
+- the `numba` heat kernel linearised the sub-system coupling such that
+  coupled sub-systems did not exchange the same energy, which created a few
+  percent of the absorbed energy for hot electrons - the coupling is now taken
+  at the Crank-Nicolson midpoint, and the default of `n_picard` is 3
+- the `numba` heat kernel failed for material properties with functions such
+  as `exp()`, e.g. the microscopic three-temperature model, since the
+  generated stepper did not know the `numpy` module
 
 [794da43]: https://github.com/dschick/udkm1Dsim/commit/794da43
 
