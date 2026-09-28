@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 
 import copy
+from unittest.mock import patch
 
 import numpy as np
 import pint
 import pytest
 import sympy
 from pint.testing import assert_allclose
-from unittest.mock import patch
 
 from udkm1Dsim import Layer, Structure
 

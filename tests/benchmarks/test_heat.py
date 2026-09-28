@@ -45,7 +45,7 @@ def test_calc_energy_flux_map(benchmark, heat):
     delays = np.r_[-1:10:0.01]*u.ps
     dists, _, _ = heat.S.get_distances_of_layers()
 
-    temp_map = 1000*np.ones((100, len(dists)))
+    temp_map = 1000*np.ones((len(delays), len(dists)))
     delta_map = temp_map
     benchmark(heat.calc_energy_flux_map, temp_map, delta_map, delays)
 

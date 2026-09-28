@@ -31,8 +31,8 @@ from time import time
 
 import numpy as np
 import pint
-from scipy.interpolate import RectBivariateSpline
-from scipy.optimize import brentq
+from scipy.interpolate import interp1d
+from scipy.optimize import brentq, newton
 
 from ..helpers import finderb, make_hash_md5
 from ..structures.layers import Layer
@@ -99,7 +99,17 @@ class Heat(Simulation):
             * flux
 
         distances (ndarray[float, Quantity]): spatial grid for heat diffusion [m]
-        ode_options (dict): options for scipy solve_ivp ode solver
+        ode_options (dict): options for scipy solve_ivp ode solver, used by the
+            ``scipy`` backend.
+        backend_options (dict): options of the ``numba`` kernel - ``theta``
+            (0.5 for Crank-Nicolson, 1 for backward Euler), ``n_picard`` and
+            ``max_step``, the largest time step in seconds. ``max_step = None``
+            resolves the time scale of the sub-system coupling, see
+            :func:`~udkm1Dsim.simulations.kernels.heat_numba.coupling_time_step`,
+            and the pump pulse width with ten steps each, and takes one step
+            per requested delay without coupling and excitation. The scheme
+            is second order in time, a smaller ``max_step`` trades speed for
+            accuracy.
 
     """
 
@@ -128,6 +138,12 @@ class Heat(Simulation):
             'max_step': np.inf,
             'rtol': 1e-3,
             'atol': 1e-6,
+            }
+        self.backend_options = {
+            'theta': 0.5,
+            'n_picard': 3,
+            'max_step': None,
+            'face_conductivity': 'harmonic',
             }
 
     def __str__(self, output=[]):
@@ -724,7 +740,6 @@ class Heat(Simulation):
             raise ValueError('Delta excitation expects a single fluence value; '
                              f'got shape {np.shape(fluence)}')
 
-        int_heat_capacities = self.S.get_layer_property_vector('_int_heat_capacity')
         thicknesses = self.S.get_layer_property_vector('_thickness')
         masses = self.S.get_layer_property_vector('_mass_unit_area')
         # masses are normalized to 1Ang^2
@@ -732,23 +747,79 @@ class Heat(Simulation):
 
         # check the initial temperature
         init_temp = self.check_initial_temperature(init_temp, distances)
-        final_temp = init_temp
-        # traverse layers
-        for i, dist in enumerate(distances):
-            idx = finderb(dist, d_start)[0]
-            if dAdz[i] > 0:
-                # if there is absorption in the current layer
-                del_E = dAdz[i]*E0*thicknesses[idx]
-
-                def fun(final_temp):
-                    return (masses[idx]*(int_heat_capacities[idx][0](final_temp)
-                                         - int_heat_capacities[idx][0](init_temp[i, 0]))
-                            - del_E)
-                final_temp[i, 0] = brentq(fun, init_temp[i, 0], 1e5)
+        final_temp = init_temp.copy()
+        # indices of the actual layers in respect to the spatial grid
+        indices = finderb(distances, d_start)
+        unique_layers = self.S.get_unique_layers()[1]
+        layer_indices = np.asarray(self.S.get_layer_vectors()[0], dtype=int)
+        # the absorbed energy is converted into a temperature rise once per
+        # unique layer for all of its grid points at once
+        for i, layer in enumerate(unique_layers):
+            select = np.flatnonzero((layer_indices[indices] == i) & (dAdz > 0))
+            if len(select) == 0:
+                continue
+            idx = indices[select]
+            del_E = dAdz[select]*E0*thicknesses[idx]
+            final_temp[select, 0] = self.solve_temperature_rise(
+                layer.int_heat_capacity[0], layer.heat_capacity[0], masses[idx],
+                init_temp[select, 0], del_E)
         delta_T = final_temp - init_temp  # this is the temperature change
         self.disp_message('Elapsed time for _temperature_after_delta_excitation_:'
                           f' {time()-t1:f} s')
         return final_temp, delta_T
+
+    @staticmethod
+    def solve_temperature_rise(int_heat_capacity, heat_capacity, masses, init_temps, energies):
+        r"""solve_temperature_rise
+
+        Solves
+
+        .. math:: m \left(C(T_2) - C(T_1)\right) = \Delta E
+
+        for the final temperatures :math:`T_2` of many grid points of the same
+        material at once, where :math:`C(T)` is the integrated heat capacity.
+        A vectorized Newton iteration starting from the linearized guess
+        :math:`T_1 + \Delta E/(m\,c(T_1))` is used, points for which it does not
+        converge fall back to a bracketed root search.
+
+        Args:
+            int_heat_capacity (@lambda): integrated heat capacity of the
+                material.
+            heat_capacity (@lambda): heat capacity of the material.
+            masses (ndarray[float]): masses of the grid points [kg].
+            init_temps (ndarray[float]): initial temperatures [K].
+            energies (ndarray[float]): absorbed energies [J].
+
+        Returns:
+            final_temps (ndarray[float]): final temperatures [K].
+
+        """
+        masses = np.asarray(masses, dtype=float)
+        init_temps = np.asarray(init_temps, dtype=float)
+        energies = np.asarray(energies, dtype=float)
+        offsets = masses*int_heat_capacity(init_temps) + energies
+
+        def fun(T):
+            return masses*int_heat_capacity(T) - offsets
+
+        def fprime(T):
+            return masses*heat_capacity(T)
+
+        x0 = init_temps + energies/np.maximum(fprime(init_temps), 1e-300)
+        with np.errstate(all='ignore'):
+            final_temps = np.atleast_1d(newton(fun, x0, fprime=fprime, tol=1e-8, maxiter=50,
+                                               disp=False))
+            residual = np.abs(fun(final_temps))
+            tolerance = 1e-10*np.maximum(np.abs(energies), 1e-300)
+            failed = ~np.isfinite(final_temps) | (residual > tolerance) \
+                | (final_temps < init_temps)
+
+        for i in np.flatnonzero(failed):
+            final_temps[i] = brentq(
+                lambda T: masses[i]*(int_heat_capacity(T) - int_heat_capacity(init_temps[i]))
+                - energies[i], init_temps[i], 1e5)
+
+        return final_temps
 
     def get_temp_map(self, delays, init_temp):
         """get_temp_map
@@ -811,7 +882,6 @@ class Heat(Simulation):
         """
         t1 = time()
         # initialize
-        L = self.S.get_number_of_layers()
         K = self.S.num_sub_systems
         F = len(self._excitation['fluence'])  # total number of excitations
 
@@ -836,12 +906,14 @@ class Heat(Simulation):
             distances = d_mid
 
         N = len(distances)
-        temp_map = np.zeros([1, N, K])
         # interpolate the initial temperature onto distance grid
         init_temp = np.zeros([N, K])
         for iii in range(K):
             init_temp[:, iii] = np.interp(distances, d_mid, input_init_temp[:, iii])
-        temp_map[0, :, :] = init_temp  # this is initial temperature before the simulation starts
+        # the results of all intervals are collected in a list and concatenated
+        # once at the end - the first entry is the initial temperature before
+        # the simulation starts
+        temp_maps = [init_temp.reshape([1, N, K])]
 
         num_ex = 1  # excitation counter
         excitation_delays = np.array([])
@@ -858,7 +930,7 @@ class Heat(Simulation):
             fluence = excitation[3]
             # determine if a temperature gradient is present and if
             # heat diffusion is required
-            temp_gradient = np.sum(np.sum(np.abs(np.diff(temp_map[-1, :, :], 1, 0))))
+            temp_gradient = np.sum(np.abs(np.diff(temp_maps[-1][-1, :, :], 1, 0)))
             if self.heat_diffusion and (len(sub_delays) > 2) \
                     and ((np.sum(fluence) == 0 and temp_gradient != 0)
                          or (np.sum(fluence) > 0 and np.sum(pulse_width) > 0)
@@ -922,29 +994,26 @@ class Heat(Simulation):
                 # initial temperature + every unhandled case
                 temp = np.tile(np.reshape(init_temp, [1, N, K]), [len(sub_delays), 1, 1])
 
-            # concat results
-            temp_map = np.append(temp_map, temp, axis=0)
+            # collect results
+            temp_maps.append(temp)
             # set the initial temperature for the next iteration
             if len(special_init_temp) > 0:
                 init_temp = special_init_temp
             else:
-                init_temp = temp_map[-1, :, :].copy()
+                init_temp = temp[-1, :, :].copy()
             # increase excitation counter
             if np.sum(fluence) > 0:
                 num_ex += len(fluence)
 
+        temp_map = np.concatenate(temp_maps, axis=0)
+
         if not np.array_equal(excitation_delays, delays.to('s').magnitude) or self.heat_diffusion:
             # if the time grid for the calculation is not the same as
-            # the grid to return the results on. Then extrapolate the
+            # the grid to return the results on. Then interpolate the
             # results on the original delay array but keep the first
             # element in time for the deltaTempMap calculation.
-            temp = temp_map.copy()
-            temp_map = np.zeros([len(delays)+1, L, K])
-            for iii in range(K):
-                init = np.interp(d_mid, distances, temp[0, :, iii]).reshape([1, L])
-                f = RectBivariateSpline(distances, excitation_delays, temp[1:, :, iii].T,
-                                        kx=1, ky=1)
-                temp_map[:, :, iii] = np.append(init, f(d_mid, delays.to('s').magnitude).T, axis=0)
+            temp_map = self.resample_temp_map(temp_map, distances, excitation_delays, d_mid,
+                                              delays.to('s').magnitude)
 
         # calculate the difference temperature map
         delta_temp_map = np.diff(temp_map, axis=0)
@@ -953,6 +1022,52 @@ class Heat(Simulation):
         self.disp_message('Elapsed time for _temp_map_:'
                           f' {time()-t1:f} s')
         return np.squeeze(temp_map), np.squeeze(delta_temp_map), checked_excitation
+
+    @staticmethod
+    def resample_temp_map(temp_map, distances, excitation_delays, d_mid, delays):
+        r"""resample_temp_map
+
+        Resamples a temperature map from the spatial grid and the delays of the
+        calculation onto the centers of the layers and the requested delays by
+        bilinear interpolation. The first entry in time, the initial
+        temperature, is only interpolated in space and kept as first entry.
+
+        The centers of the layers are usually part of the spatial grid, in
+        which case the spatial interpolation reduces to picking these points.
+
+        Args:
+            temp_map (ndarray[float]): temperature map :math:`(M'+1) \times N
+                \times K` on the calculation grid, with the initial temperature
+                as first entry.
+            distances (ndarray[float]): spatial grid of the calculation [m].
+            excitation_delays (ndarray[float]): delays of the calculation [s].
+            d_mid (ndarray[float]): centers of the layers [m].
+            delays (ndarray[float]): requested delays [s].
+
+        Returns:
+            temp_map (ndarray[float]): resampled temperature map
+            :math:`(M+1) \times L \times K`.
+
+        """
+        distances = np.asarray(distances, dtype=float)
+        # linear interpolation in space as index and weight of the lower node
+        lower = np.clip(np.searchsorted(distances, d_mid, side='right') - 1, 0,
+                        max(len(distances)-2, 0))
+        if len(distances) > 1:
+            upper = lower + 1
+            weight = (d_mid - distances[lower])/(distances[upper] - distances[lower])
+            weight = np.clip(weight, 0, 1)
+        else:
+            upper = lower
+            weight = np.zeros_like(d_mid)
+        spatial = (1-weight)[np.newaxis, :, np.newaxis]*temp_map[:, lower, :] \
+            + weight[np.newaxis, :, np.newaxis]*temp_map[:, upper, :]
+
+        # linear interpolation in time of all layers and sub-systems at once
+        f = interp1d(excitation_delays, spatial[1:, :, :], axis=0, kind='linear',
+                     bounds_error=False, fill_value=(spatial[1, :, :], spatial[-1, :, :]),
+                     assume_sorted=True)
+        return np.concatenate((spatial[0:1, :, :], f(delays)), axis=0)
 
     def calc_heat_diffusion(self, init_temp, distances, delays, delay_pump, pulse_width, fluence):
         r"""calc_heat_diffusion
@@ -1049,7 +1164,8 @@ class Heat(Simulation):
                                 dAdz,
                                 self._boundary_conditions,
                                 self.ode_options,
-                                self.progress_bar)
+                                self.progress_bar,
+                                self.backend_options)
 
         if np.any(fluence):
             self.disp_message(f'Elapsed time for _heat_diffusion_ with {len(fluence):d} '
@@ -1079,18 +1195,21 @@ class Heat(Simulation):
         (M, N, K) = temp_map.shape
         init_temp = self.check_initial_temperature(init_temp)
 
-        energy_map = np.zeros_like(temp_map)
+        energy_map = np.zeros_like(temp_map, dtype=float)
 
-        int_heat_capacities = self.S.get_layer_property_vector('int_heat_capacity')
         masses = self.S.get_layer_property_vector('_mass')
+        unique_layers = self.S.get_unique_layers()[1]
 
-        for k in range(K):
-            for i in range(M):
-                for j in range(N):
-                    energy_map[i, j, k] = masses[j] * (
-                        int_heat_capacities[j][k](temp_map[i, j, k])
-                        - int_heat_capacities[j][k](init_temp[j, k])
-                        )
+        # the integrated heat capacity is evaluated once per unique layer and
+        # sub-system for all of its positions and delays at once
+        for i, positions in enumerate(self.S.get_all_positions_per_unique_layer().values()):
+            int_heat_capacities = unique_layers[i].int_heat_capacity
+            for k in range(K):
+                energy_map[:, positions, k] = masses[positions][np.newaxis, :] * (
+                    self.evaluate_property(int_heat_capacities[k], temp_map[:, positions, k])
+                    - self.evaluate_property(int_heat_capacities[k],
+                                             init_temp[positions, k])[np.newaxis, :]
+                    )
 
         self.disp_message(f'Elapsed time for _energy_map_: {time()-t1:f} s')
 
@@ -1136,26 +1255,53 @@ class Heat(Simulation):
 
         energy_flux_map = np.zeros((M, N, K, 3))
 
-        heat_capacities = self.S.get_layer_property_vector('heat_capacity')
-        sub_system_couplings = self.S.get_layer_property_vector('sub_system_coupling')
         masses = self.S.get_layer_property_vector('_mass')
         volumes = self.S.get_layer_property_vector('_volume')
+        unique_layers = self.S.get_unique_layers()[1]
 
-        for k in range(K):
-            for i in range(M):
-                for j in range(N):
-                    energy_flux_map[i, j, k, 0] = masses[j] * \
-                        heat_capacities[j][k](temp_map[i, j, k]) * \
-                        delta_temp_map[i, j, k] / delay_intervals[i]
-                    if K > 1:
-                        energy_flux_map[i, j, k, 1] = volumes[j] * \
-                            sub_system_couplings[j][k](temp_map[i, j, :])
-                        energy_flux_map[i, j, k, 2] = energy_flux_map[i, j, k, 0] -\
-                            energy_flux_map[i, j, k, 1]
+        # the material properties are evaluated once per unique layer and
+        # sub-system for all of its positions and delays at once
+        for i, positions in enumerate(self.S.get_all_positions_per_unique_layer().values()):
+            heat_capacities = unique_layers[i].heat_capacity
+            sub_system_couplings = unique_layers[i].sub_system_coupling
+            # sub-systems along the first axis for the coupling functions
+            temps = np.moveaxis(temp_map[:, positions, :], 2, 0)
+            for k in range(K):
+                energy_flux_map[:, positions, k, 0] = masses[positions][np.newaxis, :] \
+                    * self.evaluate_property(heat_capacities[k], temp_map[:, positions, k]) \
+                    * delta_temp_map[:, positions, k] / delay_intervals[:, np.newaxis]
+                if K > 1:
+                    energy_flux_map[:, positions, k, 1] = volumes[positions][np.newaxis, :] \
+                        * self.evaluate_property(sub_system_couplings[k], temps,
+                                                 temps.shape[1:])
+                    energy_flux_map[:, positions, k, 2] = energy_flux_map[:, positions, k, 0] \
+                        - energy_flux_map[:, positions, k, 1]
 
         self.disp_message(f'Elapsed time for _energy_flux_map_: {time()-t1:f} s')
 
         return energy_flux_map
+
+    @staticmethod
+    def evaluate_property(func, temps, shape=None):
+        """evaluate_property
+
+        Evaluates a temperature-dependent material property for an array of
+        temperatures. A constant property returns a scalar, which is broadcast
+        to the shape of the temperatures.
+
+        Args:
+            func (@lambda): material property function.
+            temps (ndarray[float]): temperatures.
+            shape (tuple, optional): shape of the result. Defaults to the shape
+                of ``temps``.
+
+        Returns:
+            values (ndarray[float]): values of the property.
+
+        """
+        if shape is None:
+            shape = np.shape(temps)
+        return np.broadcast_to(np.asarray(func(temps), dtype=float), shape)
 
     @property
     def backend(self):

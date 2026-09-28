@@ -708,9 +708,9 @@ class Structure:
             # parsing errors are reported before any time integration starts.
             # numba compiles its functions lazily, hence a numba typing error
             # only surfaces on the first evaluation of the right-hand side.
-            raise ValueError('The property _{:s}_ of layer _{:s}_ cannot be compiled for '
-                             'the _{:s}_ backend!'.format(
-                                 property_name, layer.id, backend)) from e
+            raise ValueError(f'The property _{property_name:s}_ of layer _{layer.id:s}_ cannot '
+                             'be compiled for '
+                             f'the _{backend:s}_ backend!') from e
 
     def get_numel_of_layer_property(self, property_name):
         """get_numel_of_layer_property

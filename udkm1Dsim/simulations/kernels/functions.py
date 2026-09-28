@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
 
 # The MIT License (MIT)
 # Copyright (c) 2020 Daniel Schick
@@ -27,10 +26,11 @@ __all__ = ['is_vector_property', 'compile_property']
 
 __docformat__ = 'restructuredtext'
 
-from . import HAS_NUMBA
 import numpy  # noqa: F401 - required in the namespace of the generated code
 from sympy import IndexedBase, lambdify, symbols, sympify
 from sympy.printing.numpy import NumPyPrinter
+
+from . import HAS_NUMBA
 
 if HAS_NUMBA:
     from numba import njit
@@ -90,6 +90,9 @@ def compile_property(raw_lambda_str, k, use_numba=False):
         use_numba (boolean, optional): compile the function with ``numba``.
             Defaults to False.
 
+    The returned function carries the ``sympy`` expression it was built from as
+    ``expression``, together with ``is_vector`` and ``num_sub_systems``.
+
     Returns:
         func (@lambda): compiled function of the material property.
 
@@ -110,11 +113,18 @@ def compile_property(raw_lambda_str, k, use_numba=False):
         # temperature vector T[0], T[1], ... and the source of the function is
         # generated directly in order to avoid the array-unpacking of lambdify
         T = IndexedBase('T')
-        indexed = expr.subs({symbols('T_{:d}'.format(i)): T[i] for i in range(k)})
-        func = _exec_function('    return {:s}\n'.format(NumPyPrinter().doprint(indexed)))
+        indexed = expr.subs({symbols(f'T_{i:d}'): T[i] for i in range(k)})
+        func = _exec_function(f'    return {NumPyPrinter().doprint(indexed):s}\n')
 
     if use_numba:
         func = njit(func)
+
+    # the expression is kept on the function, so that a backend which fuses all
+    # properties of a sample structure into a single compiled right-hand side
+    # can recover it without being handed the strings a second time
+    func.expression = expr
+    func.is_vector = vector
+    func.num_sub_systems = k
 
     return func
 
