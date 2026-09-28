@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
 
 # The MIT License (MIT)
 # Copyright (c) 2020 Daniel Schick
@@ -25,11 +24,12 @@
 
 """Computational kernels for the simulations.
 
-This sub-package holds the backend-specific evaluators that the simulation
-classes dispatch to. It does not contain a numerical integrator on its own -
-the time integration stays within the simulation classes, only the evaluation
-of the right-hand side and of the temperature-dependent material parameters
-is backend-specific.
+This sub-package holds the backend-specific solvers that the simulation
+classes dispatch to: the evaluation of the right-hand side and of the
+temperature-dependent material parameters as well as the time integration.
+The ``scipy`` kernels integrate with ``scipy.integrate.solve_ivp``, the
+``numba`` kernels bring their own integrators in nopython mode. The
+simulation classes only prepare the inputs and post-process the results.
 
 The optional ``numba`` dependency is probed here and nowhere else in the
 package. ``HAS_NUMBA`` is ``False`` if ``numba`` is not installed, in which

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from udkm1Dsim import PhononNum, u
+from udkm1Dsim.simulations.kernels import phonon_scipy
 
 # fixtures
 
@@ -66,7 +67,7 @@ def test_phonon_num_ode_func(benchmark, structure, delays, sticks):
     force_from_heat = PhononNum.calc_force_from_heat(sticks, spring_consts)
     x0 = np.zeros([2*L])
     delays = delays.to('s').magnitude
-    benchmark(PhononNum.ode_func,
+    benchmark(phonon_scipy.odefunc,
               0,
               x0,
               delays,
