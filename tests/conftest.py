@@ -90,6 +90,9 @@ def properties():
              'anisotropy': [1, 2, 3]*u.J/u.m**3,
              'exch_stiffness': 1*u.J/u.m,
              'mag_saturation': 1*u.J/u.T/u.m**3,
+             'gilbert_damping': 0.01,
+             'inertial_time': 100*u.fs,
+             'magnetoelastic_coupling': 1e6*u.J/u.m**3,
              }
     return props
 

@@ -156,6 +156,111 @@ def test_layer_mag_saturation(layer):
     assert_equal(layer.mag_saturation, 1*u.J/u.T/u.m**3)
 
 
+def test_layer_gilbert_damping(layer):
+    assert layer.gilbert_damping == 0.01
+
+
+def test_layer_inertial_time(layer):
+    assert_approx(layer.inertial_time, 100*u.fs)
+
+
+def test_layer_magnetoelastic_coupling(layer):
+    assert_equal(layer.magnetoelastic_coupling, 1e6*u.J/u.m**3)
+
+
+def test_layer_exch_relax_rate(layer):
+    """the exchange-relaxation rate is off by default and a plain float"""
+    assert layer.exch_relax_rate == 0.0
+    layer.exch_relax_rate = 0.013
+    assert layer.exch_relax_rate == 0.013
+    layer.exch_relax_rate = 0.0
+
+
+def test_layer_concentration(properties):
+    """the sublattice concentrations default to equal shares, to the fractions
+    of a mixed atom with one constituent per sublattice, and can be set"""
+    import udkm1Dsim as ud
+    from udkm1Dsim import Layer
+    single = Layer(id='ferro', name='ferro', **properties)
+    assert single.concentration == 1.0
+    props = dict(properties)
+    J = np.array([[4e-20, -3e-21], [-1e-20, 4e-21]])
+    props.update({'eff_spin': [1.5, 3.5], 'mag_moment': [2.2, 7.6]*u.bohr_magneton,
+                  'mf_exch_coupling': J*u.J})
+    layer = Layer(id='ferri', name='ferri', **props)
+    assert np.allclose(layer.concentration, [0.5, 0.5])
+    layer.concentration = [0.75, 0.25]
+    assert np.allclose(layer.concentration, [0.75, 0.25])
+    assert layer.check_sublattices() == 2
+    with pytest.raises(ValueError):
+        layer.concentration = [1, 2, 3]
+        layer.check_sublattices()
+    tm = ud.Atom('Fe')
+    re = ud.Atom('Gd')
+    mixed = ud.AtomMixed('GdFe')
+    mixed.add_atom(tm, 0.8)
+    mixed.add_atom(re, 0.2)
+    amorph = ud.AmorphousLayer('ferri', 'ferri', thickness=1*u.nm, density=8000*u.kg/u.m**3,
+                               atom=mixed, **props)
+    assert np.allclose(amorph.concentration, [0.8, 0.2])
+    assert '_concentration' in amorph.get_property_dict(types='magnetic')
+    amorph.__str__()
+
+
+def test_layer_magnetic_property_dict(layer):
+    """the magnetic hash must cover all parameters the magnetization kernels use"""
+    props = layer.get_property_dict(types='magnetic')
+    for key in ['_curie_temp', '_eff_spin', '_aniso_exponent', '_anisotropy', '_exch_stiffness',
+                '_mag_saturation', '_mag_moment', '_lamda', '_gilbert_damping',
+                '_inertial_time', '_magnetoelastic_coupling', '_mf_exch_coupling',
+                '_exch_relax_rate']:
+        assert key in props
+
+
+def test_layer_sublattices(properties):
+    """per-sublattice lists, the exchange matrix and the derived ordering
+    temperature of a two-sublattice (ferrimagnetic) layer"""
+    import scipy.constants as constants
+
+    from udkm1Dsim import Layer
+    props = dict(properties)
+    props.update({'eff_spin': [1.5, 3.5], 'mag_moment': [2.2, 7.6]*u.bohr_magneton,
+                  'lamda': [0.05, 0.1], 'mag_saturation': [1e6, 5e5]*u.J/u.T/u.m**3,
+                  'anisotropy': [[1e5, 0, 0], [2e5, 0, 0]]*u.J/u.m**3})
+    # without an exchange matrix a multi-sublattice layer must warn
+    with pytest.warns(UserWarning):
+        layer = Layer(id='ferri', name='ferri', **props)
+    assert layer.num_sublattices == 2
+    assert np.allclose(layer.eff_spin, [1.5, 3.5])
+    assert layer.anisotropy.magnitude.shape == (2, 3)
+    # without an exchange matrix there is no mean-field coupling
+    assert np.allclose(layer.mf_exch_coupling.magnitude, 0)
+    J = np.array([[4e-20, -3e-21], [-1e-20, 4e-21]])
+    layer.mf_exch_coupling = J*u.J
+    assert np.allclose(layer.mf_exch_coupling.magnitude, J)
+    # the ordering temperature is the largest eigenvalue of (S+1)/(3S) J / k_B
+    factors = (np.r_[1.5, 3.5]+1)/(3*np.r_[1.5, 3.5])
+    tc = np.max(np.linalg.eigvals(factors[:, None]*J)).real/constants.k
+    assert np.isclose(layer.curie_temp.magnitude, tc)
+    assert np.allclose(layer.sublattice_sign_pattern(), [1, -1])
+    assert layer.check_sublattices() == 2
+    # a single-sublattice layer derives the exchange from the Curie temperature
+    single = Layer(id='ferro', name='ferro', **properties)
+    assert np.isclose(single.mf_exch_coupling.magnitude, 3*1/2*constants.k*100)
+    # and back: setting the exchange derives the Curie temperature
+    single.mf_exch_coupling = 3*1/2*constants.k*200*u.J
+    assert np.isclose(single.curie_temp.magnitude, 200)
+    with pytest.warns(UserWarning):
+        single.curie_temp = 300*u.K
+    assert np.isclose(single.curie_temp.magnitude, 200)
+    # the matrix can be given on construction
+    ferri = Layer(id='ferri2', name='ferri2', mf_exch_coupling=J*u.J, **props)
+    assert np.isclose(ferri.curie_temp.magnitude, tc)
+    with pytest.raises(ValueError):
+        layer.eff_spin = [1, 2, 3]
+        layer.check_sublattices()
+
+
 @pytest.mark.parametrize('input, expected, expected_str',
                          [(1, 1.0, '1.0'),
                           (1.0, 1.0, '1.0'),

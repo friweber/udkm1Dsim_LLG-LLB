@@ -82,6 +82,74 @@ def lambdify_expression(expression, k):
     return lambdify(symbols('T'), expression, modules='numpy')
 
 
+def sublattice_array(value, name):
+    """sublattice_array
+
+    Converts a per-sublattice magnetic property, given as a scalar or a list
+    of one value per sublattice, into a one-dimensional float array in SI
+    base units. Pint quantities, lists of quantities and plain numbers are
+    accepted.
+
+    Args:
+        value (float, Quantity, list): scalar or per-sublattice values.
+        name (str): name of the property for error messages.
+
+    Returns:
+        values (ndarray[float]): per-sublattice values in SI base units.
+
+    """
+    if isinstance(value, Q_):
+        values = np.atleast_1d(np.asarray(value.to_base_units().magnitude, dtype=float))
+    elif isinstance(value, (list, tuple)):
+        values = np.array([v.to_base_units().magnitude if isinstance(v, Q_) else v
+                           for v in value], dtype=float)
+    else:
+        values = np.atleast_1d(np.asarray(value, dtype=float))
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError(f'The magnetic property _{name:s}_ must be a scalar or a list with one '
+                         'value per sublattice!')
+    return values
+
+
+def scalar_or_array(values):
+    """scalar_or_array
+
+    Returns a single-element array as a float and any other array unchanged,
+    so that single-sublattice layers keep their scalar interface.
+
+    Args:
+        values (ndarray[float]): per-sublattice values.
+
+    Returns:
+        value (float, ndarray[float]): scalar or array.
+
+    """
+    values = np.asarray(values)
+    if values.size == 1:
+        return float(values.reshape(-1)[0])
+    return values
+
+
+def _format_quantity(quantity):
+    """_format_quantity
+
+    Formats a scalar or array quantity for the string representation of a
+    layer, falling back to the plain string of array quantities that pint
+    cannot format with a precision.
+
+    Args:
+        quantity (Quantity): scalar or array quantity.
+
+    Returns:
+        text (str): formatted quantity.
+
+    """
+    try:
+        return f'{quantity:.4g~P}'
+    except (TypeError, ValueError):
+        return f'{quantity:~P}'
+
+
 class Layer:
     r"""Layer
 
@@ -153,6 +221,13 @@ class Layer:
         anisotropy (ndarray[float]): anisotropy at T=0 K [J/m³] as x,y,z component vector.
         exch_stiffness (float): exchange stiffness at T=0 K [J/m].
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
+        gilbert_damping (float): Gilbert damping parameter of the LLG.
+        inertial_time (float): inertial relaxation time of the inertial LLG [s].
+        magnetoelastic_coupling (float): magnetoelastic coupling constant
+            :math:`B_1` at T=0 K [J/m³].
+        exch_relax_rate (float): dimensionless inter-sublattice
+            exchange-relaxation rate :math:`\lambda_\mathrm{ex}`.
+        concentration (ndarray[float]): concentrations of the sublattices.
 
     """
 
@@ -187,13 +262,24 @@ class Layer:
                              'the same number of elements!')
 
         self.eff_spin = kwargs.get('eff_spin', 0.0)
-        self.curie_temp = kwargs.get('curie_temp', 0.0*u.K)
+        if 'mf_exch_coupling' in kwargs:
+            # an explicit exchange matrix, required for several sublattices,
+            # from which the Curie temperature is derived
+            self.mf_exch_coupling = kwargs['mf_exch_coupling']
+        else:
+            self.curie_temp = kwargs.get('curie_temp', 0.0*u.K)
         self.lamda = kwargs.get('lamda', 0.0)
         self.mag_moment = kwargs.get('mag_moment', 0.0*u.bohr_magneton)
         self.aniso_exponent = kwargs.get('aniso_exponent', 0.0)
         self.anisotropy = kwargs.get('anisotropy', [0.0, 0.0, 0.0]*u.J/u.m**3)
         self.exch_stiffness = kwargs.get('exch_stiffness', 0.0*u.J/u.m)
         self.mag_saturation = kwargs.get('mag_saturation', 0.0*u.J/u.T/u.m**3)
+        self.gilbert_damping = kwargs.get('gilbert_damping', 0.0)
+        self.inertial_time = kwargs.get('inertial_time', 0.0*u.s)
+        self.magnetoelastic_coupling = kwargs.get('magnetoelastic_coupling', 0.0*u.J/u.m**3)
+        self.exch_relax_rate = kwargs.get('exch_relax_rate', 0.0)
+        # last, since the default is derived from the other sublattice properties
+        self.concentration = kwargs.get('concentration', None)
 
     def __str__(self):
         """String representation of this class"""
@@ -223,18 +309,25 @@ class Layer:
                    ['linear thermal expansion', '\n'.join(self.lin_therm_exp_str)],
                    ['heat capacity', ' J/(kg K)\n'.join(self.heat_capacity_str) + ' J/(kg K)'],
                    ['subsystem coupling', ' W/m³\n'.join(self.sub_system_coupling_str) + ' W/m³'],
+                   ['number of sublattices', self.num_sublattices],
                    ['effective spin', self.eff_spin],
                    ['Curie temperature', '{:.4g~P}'.format(self.curie_temp.to('K'))],
-                   ['mean-field exch. coupling', '{:.4g~P}'.format(
+                   ['mean-field exch. coupling', _format_quantity(
                        self.mf_exch_coupling.to('m**2*kg/s**2'))],
                    ['coupling to bath parameter', self.lamda],
-                   ['atomic magnetic moment', '{:.4g~P}'.format(self.mag_moment.to(
+                   ['atomic magnetic moment', _format_quantity(self.mag_moment.to(
                        'bohr_magneton'))],
                    ['uniaxial anisotropy exponent', self.aniso_exponent],
-                   ['anisotropy', '{:.4g~P}'.format(self.anisotropy.to('J/m**3'))],
+                   ['anisotropy', _format_quantity(self.anisotropy.to('J/m**3'))],
                    ['exchange stiffness', '{:.4g~P}'.format(self.exch_stiffness.to('J/m'))],
-                   ['saturation magnetization', '{:.4g~P}'.format(
-                       self.mag_saturation.to('J/T/m**3'))]]
+                   ['saturation magnetization', _format_quantity(
+                       self.mag_saturation.to('J/T/m**3'))],
+                   ['Gilbert damping', self.gilbert_damping],
+                   ['inertial relaxation time', _format_quantity(self.inertial_time.to('fs'))],
+                   ['magnetoelastic coupling', _format_quantity(
+                       self.magnetoelastic_coupling.to('J/m**3'))],
+                   ['exchange-relaxation rate', self.exch_relax_rate],
+                   ['sublattice concentration', self.concentration]]
 
         return output
 
@@ -335,7 +428,7 @@ class Layer:
         K = self.num_sub_systems
         k = len(inputs)
         if k != K and change_num_sub_systems:
-            print('Number of subsystems changed from {:d} to {:d}.'.format(K, k))
+            print(f'Number of subsystems changed from {K:d} to {k:d}.')
             self.num_sub_systems = k
 
         # traverse each list element and convert it to a sympy expression
@@ -354,9 +447,9 @@ class Layer:
                 except Exception as e:
                     # do not swallow the error: a partially filled list would
                     # only fail later on, with no hint at the actual cause
-                    raise ValueError('The string input _{:s}_ of layer _{:s}_ cannot be '
-                                     'converted into a sympy expression!'.format(
-                                         input.strip(), self.id)) from e
+                    raise ValueError(f'The string input _{input.strip():s}_ of layer '
+                                     f'_{self.id:s}_ cannot be converted into a sympy '
+                                     'expression!') from e
             elif isinstance(input, (int, float)):
                 output.append(sympify(str(float(input))))
             elif isinstance(input, object):
@@ -429,9 +522,13 @@ class Layer:
                                         '_thickness'],
                                'optical': ['_c_axis', '_opt_pen_depth', 'opt_ref_index',
                                            'opt_ref_index_per_strain'],
-                               'magnetic': ['_thickness', 'magnetization', 'eff_spin',
-                                            '_curie_temp', '_aniso_exponents', '_anisotropy',
-                                            '_exch_stiffness', '_mag_saturation', 'lamda'],
+                               'magnetic': ['_thickness', '_magnetization', 'magnetization',
+                                            '_eff_spin', '_curie_temp', '_mf_exch_coupling',
+                                            '_mag_moment', '_aniso_exponent', '_anisotropy',
+                                            '_exch_stiffness', '_mag_saturation', '_lamda',
+                                            '_gilbert_damping', '_inertial_time',
+                                            '_magnetoelastic_coupling', '_exch_relax_rate',
+                                            '_concentration'],
                                }
 
         types = (kwargs.get('types', 'all'))
@@ -514,16 +611,69 @@ class Layer:
     def calc_mf_exchange_coupling(self):
         r"""calc_mf_exchange_coupling
 
-        Calculate the mean-field exchange coupling constant
+        Calculate the mean-field exchange coupling constant of a
+        single-sublattice layer from its Curie temperature
 
-        .. math:: J = \frac{3}{S_{eff}+1} k_B T_C
+        .. math:: J = \frac{3 S}{S+1} k_B T_C
+
+        For layers with several sublattices the exchange matrix must be given
+        explicitly via ``mf_exch_coupling``, in which case the Curie
+        temperature is derived from it instead, see
+        :meth:`calc_curie_temp_from_exchange`. An explicitly set exchange
+        matrix is never overwritten.
 
         """
+        if getattr(self, '_mf_exch_explicit', False):
+            return
+        P = self.num_sublattices
+        eff_spins = np.broadcast_to(self._eff_spin, (P,))
         try:
-            self._mf_exch_coupling = 3*self.eff_spin/(self.eff_spin+1)*constants.k*self._curie_temp
+            curie_temp = self._curie_temp
         except AttributeError:
-            # on initialization self._curie_temp
-            self._mf_exch_coupling = 0
+            # on initialization self._curie_temp is not yet set
+            curie_temp = 0.0
+        self._mf_exch_coupling = np.zeros((P, P))
+        if P == 1:
+            # the classical limit S -> inf of 3S/(S+1) is 3
+            S = eff_spins[0]
+            factor = 3.0 if np.isinf(S) else 3*S/(S + 1)
+            J = factor*constants.k*curie_temp
+            self._mf_exch_coupling[0, 0] = J if np.isfinite(J) else 0.0
+
+    def calc_curie_temp_from_exchange(self):
+        r"""calc_curie_temp_from_exchange
+
+        Calculate the mean-field ordering (Curie) temperature of the coupled
+        sublattices as the largest eigenvalue of the linearized
+        self-consistent equations
+
+        .. math:: k_B T_C = \max \mathrm{eig}\left(\frac{S_a+1}{3 S_a} J_{ab}\right)
+
+        which reduces to :math:`T_C = \frac{S+1}{3 S k_B} J` for one sublattice.
+
+        Returns:
+            curie_temp (float): ordering temperature [K].
+
+        """
+        from ..simulations.kernels.mean_field import ordering_temperature
+        P = self.num_sublattices
+        return ordering_temperature(self._mf_exch_coupling, np.broadcast_to(self._eff_spin, (P,)))
+
+    def sublattice_sign_pattern(self):
+        r"""sublattice_sign_pattern
+
+        Relative orientation of the sublattices in the mean-field ground
+        state, given by the signs of the eigenvector of the largest eigenvalue
+        of the linearized self-consistent equations. Antiferromagnetically
+        coupled sublattices (negative off-diagonal exchange) are antiparallel.
+
+        Returns:
+            signs (ndarray[float]): +1 or -1 per sublattice.
+
+        """
+        from ..simulations.kernels.mean_field import sublattice_signs
+        P = self.num_sublattices
+        return sublattice_signs(self._mf_exch_coupling, np.broadcast_to(self._eff_spin, (P,)))
 
     @property
     def thickness(self):
@@ -750,49 +900,160 @@ class Layer:
                 for expression in self._sub_system_coupling_exp]
 
     @property
+    def num_sublattices(self):
+        """Number of magnetic sublattices, the largest number of values given
+        for any per-sublattice magnetic property."""
+        sizes = [np.size(getattr(self, name)) for name in
+                 ('_eff_spin', '_mag_moment', '_lamda', '_gilbert_damping', '_inertial_time',
+                  '_mag_saturation', '_aniso_exponent', '_magnetoelastic_coupling')
+                 if hasattr(self, name)]
+        if hasattr(self, '_anisotropy'):
+            sizes.append(np.shape(self._anisotropy)[0])
+        return max(sizes) if sizes else 1
+
+    def check_sublattices(self):
+        """check_sublattices
+
+        Checks that all per-sublattice magnetic properties have either one
+        value or one value per sublattice.
+
+        Returns:
+            P (int): number of sublattices.
+
+        """
+        P = self.num_sublattices
+        if not getattr(self, '_mf_exch_explicit', False) \
+                and self._mf_exch_coupling.shape != (P, P):
+            # sublattices were added after the exchange was derived
+            self.calc_mf_exchange_coupling()
+        if not getattr(self, '_concentration_explicit', False):
+            # sublattices or the atom may have changed since the initialization
+            self._concentration = self._derive_concentration()
+        for name in ('_eff_spin', '_mag_moment', '_lamda', '_gilbert_damping', '_inertial_time',
+                     '_mag_saturation', '_aniso_exponent', '_magnetoelastic_coupling',
+                     '_concentration'):
+            if np.size(getattr(self, name)) not in (1, P):
+                raise ValueError('The magnetic property _{:s}_ of layer _{:s}_ has {:d} values '
+                                 'but the layer has {:d} sublattices!'.format(
+                                     name.lstrip('_'), self.id, np.size(getattr(self, name)), P))
+        if np.shape(self._anisotropy)[0] not in (1, P):
+            raise ValueError(f'The anisotropy of layer _{self.id:s}_ must have one or {P:d} '
+                             'vectors!')
+        if self._mf_exch_coupling.shape != (P, P):
+            raise ValueError(f'The mean-field exchange coupling of layer _{self.id:s}_ must be a '
+                             f'{P:d}x{P:d} matrix!')
+        return P
+
+    @property
     def eff_spin(self):
-        return self._eff_spin
+        return scalar_or_array(self._eff_spin)
 
     @eff_spin.setter
     def eff_spin(self, eff_spin):
-        self._eff_spin = float(eff_spin)
+        self._eff_spin = sublattice_array(eff_spin, 'eff_spin')
         self.calc_mf_exchange_coupling()
 
     @property
     def curie_temp(self):
         return Q_(self._curie_temp, u.K)
 
-    @property
-    def mf_exch_coupling(self):
-        return Q_(self._mf_exch_coupling, u.m**2*u.kg/(u.s**2))
-
     @curie_temp.setter
     def curie_temp(self, curie_temp):
+        if getattr(self, '_mf_exch_explicit', False):
+            warnings.warn(f'The Curie temperature of layer _{self.id:s}_ is derived from its '
+                          'explicit '
+                          'mean-field exchange matrix _mf_exch_coupling_ and cannot be set '
+                          'directly - the value is ignored!')
+            return
         self._curie_temp = float(curie_temp.to_base_units().magnitude)
+        if self.num_sublattices > 1:
+            warnings.warn('A layer with several sublattices needs an explicit mean-field '
+                          'exchange matrix _mf_exch_coupling_, from which the Curie '
+                          'temperature is derived!')
         self.calc_mf_exchange_coupling()
 
     @property
+    def mf_exch_coupling(self):
+        J = self._mf_exch_coupling
+        if J.shape == (1, 1):
+            J = J[0, 0]
+        return Q_(J, u.m**2*u.kg/(u.s**2))
+
+    @mf_exch_coupling.setter
+    def mf_exch_coupling(self, mf_exch_coupling):
+        r"""Mean-field exchange matrix :math:`J_{ab}` [J], where row :math:`a`
+        holds the coupling constants of the field acting on sublattice
+        :math:`a` due to sublattice :math:`b`. A scalar is the single-sublattice
+        constant. Negative off-diagonal elements couple antiferromagnetically.
+        The Curie temperature is derived from the matrix."""
+        if isinstance(mf_exch_coupling, Q_):
+            J = np.asarray(mf_exch_coupling.to_base_units().magnitude, dtype=float)
+        else:
+            J = np.asarray(mf_exch_coupling, dtype=float)
+        if J.ndim == 0:
+            J = J.reshape(1, 1)
+        if J.ndim != 2 or J.shape[0] != J.shape[1]:
+            raise ValueError('The mean-field exchange coupling must be a scalar or a square '
+                             'PxP matrix with P being the number of sublattices!')
+        self._mf_exch_coupling = J
+        self._mf_exch_explicit = True
+        self._curie_temp = self.calc_curie_temp_from_exchange()
+
+    @property
+    def lamda(self):
+        return scalar_or_array(self._lamda)
+
+    @lamda.setter
+    def lamda(self, lamda):
+        self._lamda = sublattice_array(lamda, 'lamda')
+
+    @property
+    def aniso_exponent(self):
+        return scalar_or_array(self._aniso_exponent)
+
+    @aniso_exponent.setter
+    def aniso_exponent(self, aniso_exponent):
+        self._aniso_exponent = sublattice_array(aniso_exponent, 'aniso_exponent')
+
+    @property
     def mag_moment(self):
-        return Q_(self._mag_moment, u.A*u.m**2).to('bohr_magneton')
+        return Q_(scalar_or_array(self._mag_moment), u.A*u.m**2).to('bohr_magneton')
 
     @mag_moment.setter
     def mag_moment(self, mag_moment):
-        self._mag_moment = float(mag_moment.to_base_units().magnitude)
+        self._mag_moment = sublattice_array(mag_moment, 'mag_moment')
 
     @property
     def anisotropy(self):
-        return Q_(self._anisotropy, u.J/u.m**3)
+        K = self._anisotropy
+        if K.shape[0] == 1:
+            K = K[0]
+        return Q_(K, u.J/u.m**3)
 
     @anisotropy.setter
     def anisotropy(self, anisotropy):
-        self._anisotropy = np.zeros(3)
-        try:
-            if len(anisotropy) == 3:
-                self._anisotropy = anisotropy.to_base_units().magnitude
-            else:
+        r"""Anisotropy vector :math:`(K_x, K_y, K_z)` [J/m³], one for all
+        sublattices or one per sublattice as a :math:`P \times 3` array. A
+        scalar sets :math:`K_x`."""
+        if isinstance(anisotropy, Q_):
+            K = np.asarray(anisotropy.to_base_units().magnitude, dtype=float)
+        elif isinstance(anisotropy, (list, tuple)):
+            K = np.array([[v.to_base_units().magnitude if isinstance(v, Q_) else v for v in row]
+                          if isinstance(row, (list, tuple, np.ndarray, Q_)) else row
+                          for row in anisotropy], dtype=float)
+        else:
+            K = np.asarray(anisotropy, dtype=float)
+        if K.ndim == 0:
+            K = np.array([[float(K), 0.0, 0.0]])
+        elif K.ndim == 1:
+            if K.size != 3:
                 warnings.warn('Anisotropy must be a scalar or vector of length 3!')
-        except TypeError:
-            self._anisotropy[0] = anisotropy.to_base_units().magnitude
+                K = np.zeros(3)
+            K = K.reshape(1, 3)
+        elif K.ndim != 2 or K.shape[1] != 3:
+            raise ValueError('Anisotropy must be a scalar, a vector of length 3 or a Px3 array '
+                             'with P being the number of sublattices!')
+        self._anisotropy = K
 
     @property
     def exch_stiffness(self):
@@ -811,11 +1072,87 @@ class Layer:
 
     @property
     def mag_saturation(self):
-        return Q_(self._mag_saturation, u.J/u.T/u.m**3)
+        return Q_(scalar_or_array(self._mag_saturation), u.J/u.T/u.m**3)
 
     @mag_saturation.setter
     def mag_saturation(self, mag_saturation):
-        self._mag_saturation = float(mag_saturation.to_base_units().magnitude)
+        self._mag_saturation = sublattice_array(mag_saturation, 'mag_saturation')
+
+    @property
+    def gilbert_damping(self):
+        return scalar_or_array(self._gilbert_damping)
+
+    @gilbert_damping.setter
+    def gilbert_damping(self, gilbert_damping):
+        self._gilbert_damping = sublattice_array(gilbert_damping, 'gilbert_damping')
+
+    @property
+    def inertial_time(self):
+        return Q_(scalar_or_array(self._inertial_time), u.s).to('fs')
+
+    @inertial_time.setter
+    def inertial_time(self, inertial_time):
+        self._inertial_time = sublattice_array(inertial_time, 'inertial_time')
+
+    @property
+    def magnetoelastic_coupling(self):
+        return Q_(scalar_or_array(self._magnetoelastic_coupling), u.J/u.m**3)
+
+    @magnetoelastic_coupling.setter
+    def magnetoelastic_coupling(self, magnetoelastic_coupling):
+        self._magnetoelastic_coupling = sublattice_array(magnetoelastic_coupling,
+                                                         'magnetoelastic_coupling')
+
+    @property
+    def exch_relax_rate(self):
+        r"""Dimensionless inter-sublattice exchange-relaxation rate
+        :math:`\lambda_\mathrm{ex}` of the layer, one value for the whole
+        layer rather than per sublattice, since it parametrizes the coupling
+        *between* its sublattices. Zero (default) disables the torque; it
+        only has an effect for a layer with two or more sublattices and the
+        ``mfa`` :class:`~udkm1Dsim.simulations.magnetization.LLB` formulation,
+        see :func:`calc_exchange_relaxation_torque
+        <udkm1Dsim.simulations.kernels.magnetization_scipy.calc_exchange_relaxation_torque>`."""
+        return self._exch_relax_rate
+
+    @exch_relax_rate.setter
+    def exch_relax_rate(self, exch_relax_rate):
+        self._exch_relax_rate = float(exch_relax_rate)
+
+    @property
+    def concentration(self):
+        r"""Concentrations :math:`x_a` of the magnetic sublattices, which
+        enter the exchange-relaxation torque of the extended LLB. Without an
+        explicit value they are the fractions of the constituents of an
+        :class:`~udkm1Dsim.structures.atoms.AtomMixed` with one constituent
+        per sublattice, and :math:`1/P` otherwise."""
+        return scalar_or_array(self._concentration)
+
+    @concentration.setter
+    def concentration(self, concentration):
+        if concentration is None:
+            self._concentration_explicit = False
+            self._concentration = self._derive_concentration()
+        else:
+            self._concentration_explicit = True
+            self._concentration = sublattice_array(concentration, 'concentration')
+
+    def _derive_concentration(self):
+        """_derive_concentration
+
+        Default concentrations of the sublattices: the fractions of the
+        constituents of a mixed atom with one constituent per sublattice,
+        otherwise equal concentrations.
+
+        Returns:
+            concentration (ndarray[float]): concentrations of the sublattices.
+
+        """
+        P = self.num_sublattices
+        atom = getattr(self, '_atom', None)
+        if isinstance(atom, AtomMixed) and atom.num_atoms == P:
+            return np.array([atom.atoms[a][1] for a in range(P)], dtype=float)
+        return np.full(P, 1.0/P)
 
 
 class Vacuum(Layer):
@@ -906,6 +1243,13 @@ class AmorphousLayer(Layer):
         anisotropy (float): anisotropy at T=0 K [J/m³] as x,y,z component vector.
         exch_stiffness (float): exchange stiffness at T=0 K [J/m].
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
+        gilbert_damping (float): Gilbert damping parameter of the LLG.
+        inertial_time (float): inertial relaxation time of the inertial LLG [s].
+        magnetoelastic_coupling (float): magnetoelastic coupling constant
+            :math:`B_1` at T=0 K [J/m³].
+        exch_relax_rate (float): dimensionless inter-sublattice
+            exchange-relaxation rate :math:`\lambda_\mathrm{ex}`.
+        concentration (ndarray[float]): concentrations of the sublattices.
         magnetization (dict[float]): magnetization amplitude, phi and
            gamma angle inherited from the atom.
         atom (object): Atom or AtomMixed in the layer.
@@ -1062,6 +1406,13 @@ class UnitCell(Layer):
         anisotropy (float): anisotropy at T=0 K [J/m³] as x,y,z component vector.
         exch_stiffness (float): exchange stiffness at T=0 K [J/m].
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
+        gilbert_damping (float): Gilbert damping parameter of the LLG.
+        inertial_time (float): inertial relaxation time of the inertial LLG [s].
+        magnetoelastic_coupling (float): magnetoelastic coupling constant
+            :math:`B_1` at T=0 K [J/m³].
+        exch_relax_rate (float): dimensionless inter-sublattice
+            exchange-relaxation rate :math:`\lambda_\mathrm{ex}`.
+        concentration (ndarray[float]): concentrations of the sublattices.
         magnetization (list[float]): magnetization amplitudes, phi, and
            gamma angle of each atom in the unit cell.
 

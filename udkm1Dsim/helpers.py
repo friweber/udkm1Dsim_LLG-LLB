@@ -129,12 +129,10 @@ def finderb(key, array):
 
     """
     key = np.array(key, ndmin=1)
-    n = len(key)
-    i = np.zeros([n], dtype=int)
-
-    for m in range(n):
-        i[m] = finderb_nest(key[m], array)
-    return i
+    # the last index with array[i] <= key, or 0 if the key lies before the array
+    i = np.searchsorted(np.asarray(array), key, side='right') - 1
+    i[i < 0] = 0
+    return i.astype(int)
 
 
 def finderb_nest(key, array):
@@ -277,7 +275,9 @@ def convert_cartesian_to_polar(cartesian):
     amplitudes = np.sqrt(xs**2 + ys**2 + zs**2)
     mask = amplitudes != 0.  # mask for non-zero amplitudes
     polar[..., 0] = amplitudes
-    polar[mask, 1] = np.arccos(np.divide(zs[mask], amplitudes[mask]))
+    # the ratio can exceed one by rounding for vectors along z with tiny
+    # in-plane components, which would give NaN
+    polar[mask, 1] = np.arccos(np.clip(np.divide(zs[mask], amplitudes[mask]), -1, 1))
     polar[..., 2] = np.arctan2(ys, xs)
 
     return polar

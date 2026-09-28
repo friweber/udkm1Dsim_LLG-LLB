@@ -33,3 +33,48 @@
     :members:
     :inherited-members:
 ```
+
+## `simulations.kernels.phonon_scipy`
+
+```{eval-rst}
+.. automodule:: udkm1Dsim.simulations.kernels.phonon_scipy
+    :show-inheritance:
+    :members:
+    :inherited-members:
+```
+
+## `simulations.kernels.phonon_numba`
+
+```{eval-rst}
+.. automodule:: udkm1Dsim.simulations.kernels.phonon_numba
+    :show-inheritance:
+    :members:
+    :inherited-members:
+```
+
+## `simulations.kernels.mean_field`
+
+```{eval-rst}
+.. automodule:: udkm1Dsim.simulations.kernels.mean_field
+    :show-inheritance:
+    :members:
+    :inherited-members:
+```
+
+## `simulations.kernels.magnetization_scipy`
+
+```{eval-rst}
+.. automodule:: udkm1Dsim.simulations.kernels.magnetization_scipy
+    :show-inheritance:
+    :members:
+    :inherited-members:
+```
+
+## `simulations.kernels.magnetization_numba`
+
+```{eval-rst}
+.. automodule:: udkm1Dsim.simulations.kernels.magnetization_numba
+    :show-inheritance:
+    :members:
+    :inherited-members:
+```

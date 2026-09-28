@@ -1,7 +1,7 @@
 import pint
 
 from .simulations.heat import Heat
-from .simulations.magnetization import LLB, Magnetization
+from .simulations.magnetization import LLB, LLG, Magnetization, iLLG
 from .simulations.phonons import Phonon, PhononAna, PhononNum
 from .simulations.simulation import Simulation
 from .simulations.xrays import Xray, XrayDyn, XrayDynMag, XrayKin
@@ -14,7 +14,7 @@ u.formatter.default_format = '.4g~P'
 Q_ = u.Quantity
 
 __all__ = ['Atom', 'AtomMixed', 'Layer', 'Vacuum', 'AmorphousLayer', 'UnitCell', 'Structure',
-           'Simulation', 'Heat', 'Phonon', 'PhononNum', 'PhononAna', 'Magnetization', 'LLB',
-           'Xray', 'XrayKin', 'XrayDyn', 'XrayDynMag', 'u', 'Q_']
+           'Simulation', 'Heat', 'Phonon', 'PhononNum', 'PhononAna', 'Magnetization', 'LLG',
+           'iLLG', 'LLB', 'Xray', 'XrayKin', 'XrayDyn', 'XrayDynMag', 'u', 'Q_']
 
 __version__ = '2.4.1'
