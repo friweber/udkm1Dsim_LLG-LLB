@@ -70,7 +70,7 @@ _E = np.array([71/57600, 0.0, -71/16695, 71/1920, -17253/339200, 22/525, -1/40])
 
 
 def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
-          progress_bar=False, backend_options=None):
+          progress_bar=False, backend_options=None, viscous_consts=None):
     r"""solve
 
     Solves the equations of motion of the linear chain for all layers with a
@@ -100,6 +100,10 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
             not catch the instability, since the shifts of the layers are of
             the order of picometers and therefore far below the absolute
             tolerance ``atol`` that is set in meters. Defaults to None.
+        viscous_consts (ndarray[float], optional): viscous constants of the
+            springs :math:`L` [kg/s], see
+            :func:`~udkm1Dsim.simulations.kernels.phonon_scipy.viscous_constants`.
+            Defaults to None for no viscosity.
 
     Returns:
         X (ndarray[float]): shifts and velocities :math:`M \times 2L` at the
@@ -122,6 +126,9 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
     spring_consts = np.ascontiguousarray(np.reshape(np.asarray(spring_consts, dtype=float),
                                                     (L, -1)))
     masses = np.ascontiguousarray(np.asarray(masses, dtype=float))
+    if viscous_consts is None:
+        viscous_consts = np.zeros(L)
+    viscous_consts = np.ascontiguousarray(np.asarray(viscous_consts, dtype=float))
     y = np.ascontiguousarray(np.asarray(x0, dtype=float).copy())
     result = np.empty((M, y.size))
     result[0] = y
@@ -133,7 +140,8 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
     if options['max_step'] is not None:
         max_step = min(max_step, float(options['max_step']))
     else:
-        max_step = min(max_step, stability_time_step(spring_consts, masses))
+        max_step = min(max_step, stability_time_step(spring_consts, masses,
+                                                     viscous_consts=viscous_consts))
     first_step = ode_options.get('first_step', None)
     h = 0.0 if first_step is None else float(first_step)
 
@@ -144,10 +152,11 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
         if options['method'] == 'rk4':
             span = t1 - t0
             steps = 1 if not np.isfinite(max_step) else max(1, int(np.ceil(abs(span)/max_step)))
-            integrate_rk4(y, t0, t1, steps, delays, heat_forces, damping, spring_consts, masses)
+            integrate_rk4(y, t0, t1, steps, delays, heat_forces, damping, spring_consts, masses,
+                          viscous_consts)
         else:
             h = integrate_rk45(y, t0, t1, h, rtol, atol, max_step, delays, heat_forces, damping,
-                               spring_consts, masses)
+                               spring_consts, masses, viscous_consts)
         result[m] = y
         if pbar is not None:
             pbar.update(1)
@@ -159,7 +168,7 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
     return result
 
 
-def stability_time_step(spring_consts, masses, fraction=1.0):
+def stability_time_step(spring_consts, masses, fraction=1.0, viscous_consts=None):
     r"""stability_time_step
 
     Largest time step the explicit Runge-Kutta schemes may take on the
@@ -182,6 +191,13 @@ def stability_time_step(spring_consts, masses, fraction=1.0):
         masses (ndarray[float]): masses of the layers [kg].
         fraction (float, optional): fraction :math:`f` of the stability
             limit. Defaults to 1.0.
+        viscous_consts (ndarray[float], optional): viscous constants of the
+            springs :math:`L` [kg/s]. Their largest relaxation rate
+            :math:`\lambda_\mathrm{max} \leq \max_i 2(c_{i-1}+c_i)/m_i`
+            is bounded in the same way and limits the step to
+            :math:`2.5\,f/\lambda_\mathrm{max}`, inside the stability
+            region of the Dormand-Prince scheme on the negative real axis.
+            Defaults to None.
 
     Returns:
         max_step (float): largest stable time step [s].
@@ -191,10 +207,15 @@ def stability_time_step(spring_consts, masses, fraction=1.0):
     # k_i connects the layers i and i+1, the last spring is unused
     k_left = np.r_[0.0, k[:-1]]
     k_right = np.r_[k[:-1], 0.0]
-    omega_max = np.sqrt(np.max(2*(k_left + k_right)/np.asarray(masses, dtype=float)))
-    if not np.isfinite(omega_max) or omega_max <= 0:
-        return np.inf
-    return fraction/omega_max
+    masses = np.asarray(masses, dtype=float)
+    omega_max = np.sqrt(np.max(2*(k_left + k_right)/masses))
+    step = fraction/omega_max if np.isfinite(omega_max) and omega_max > 0 else np.inf
+    if viscous_consts is not None:
+        c = np.asarray(viscous_consts, dtype=float)
+        rate_max = np.max(2*(np.r_[0.0, c[:-1]] + np.r_[c[:-1], 0.0])/masses)
+        if np.isfinite(rate_max) and rate_max > 0:
+            step = min(step, 2.5*fraction/rate_max)
+    return step
 
 
 @njit(cache=True)
@@ -217,7 +238,7 @@ def _delay_index(t, delays):
 
 
 @njit(cache=True)
-def rhs(t, y, dydt, delays, heat_forces, damping, spring_consts, masses):
+def rhs(t, y, dydt, delays, heat_forces, damping, spring_consts, masses, viscous_consts):
     r"""rhs
 
     Right-hand side of the equations of motion of the linear chain, written
@@ -237,6 +258,8 @@ def rhs(t, y, dydt, delays, heat_forces, damping, spring_consts, masses):
         damping (ndarray[float]): phonon damping of the layers.
         spring_consts (ndarray[float]): spring constants :math:`L \times J`.
         masses (ndarray[float]): masses of the layers [kg].
+        viscous_consts (ndarray[float]): viscous constants of the springs
+            :math:`L` [kg/s].
 
     """
     L = len(masses)
@@ -245,6 +268,8 @@ def rhs(t, y, dydt, delays, heat_forces, damping, spring_consts, masses):
     for i in range(L):
         force = masses[i]*damping[i]*y[L+i] + heat_forces[i, m_idx]
         if i > 0:
+            # viscosity of the spring between the left neighbour and this layer
+            force -= viscous_consts[i-1]*(y[L+i] - y[L+i-1])
             # spring k_{i-1} between the left neighbour and this layer
             d = y[i] - y[i-1]
             power = d
@@ -252,6 +277,8 @@ def rhs(t, y, dydt, delays, heat_forces, damping, spring_consts, masses):
                 force -= spring_consts[i-1, j]*power
                 power *= d
         if i < L-1:
+            # viscosity of the spring between this layer and the right neighbour
+            force += viscous_consts[i]*(y[L+i+1] - y[L+i])
             # spring k_i between this layer and the right neighbour
             d = y[i+1] - y[i]
             power = d
@@ -264,7 +291,7 @@ def rhs(t, y, dydt, delays, heat_forces, damping, spring_consts, masses):
 
 @njit(cache=True)
 def integrate_rk45(y, t0, t1, h, rtol, atol, max_step, delays, heat_forces, damping,
-                   spring_consts, masses):
+                   spring_consts, masses, viscous_consts):
     """integrate_rk45
 
     Advances the state ``y`` in place from ``t0`` to ``t1`` with the adaptive
@@ -285,6 +312,7 @@ def integrate_rk45(y, t0, t1, h, rtol, atol, max_step, delays, heat_forces, damp
         damping (ndarray[float]): phonon damping of the layers.
         spring_consts (ndarray[float]): spring constants.
         masses (ndarray[float]): masses of the layers.
+        viscous_consts (ndarray[float]): viscous constants of the springs.
 
     Returns:
         h (float): step size the error control asks for next, to be reused
@@ -299,7 +327,7 @@ def integrate_rk45(y, t0, t1, h, rtol, atol, max_step, delays, heat_forces, damp
     if span <= 0.0:
         return h
 
-    rhs(t, y, k[0], delays, heat_forces, damping, spring_consts, masses)
+    rhs(t, y, k[0], delays, heat_forces, damping, spring_consts, masses, viscous_consts)
 
     if h <= 0.0:
         # initial step size estimate as in scipy's select_initial_step
@@ -335,7 +363,7 @@ def integrate_rk45(y, t0, t1, h, rtol, atol, max_step, delays, heat_forces, damp
                     acc += _A[s, q]*k[q, j]
                 y_new[j] = y[j] + h_step*acc
             rhs(t + _C[s]*h_step, y_new, k[s], delays, heat_forces, damping, spring_consts,
-                masses)
+                masses, viscous_consts)
         # y_new now holds the 5th order solution (stage 7 was evaluated at it)
 
         # error estimate
@@ -380,7 +408,8 @@ def integrate_rk45(y, t0, t1, h, rtol, atol, max_step, delays, heat_forces, damp
 
 
 @njit(cache=True)
-def integrate_rk4(y, t0, t1, steps, delays, heat_forces, damping, spring_consts, masses):
+def integrate_rk4(y, t0, t1, steps, delays, heat_forces, damping, spring_consts, masses,
+                  viscous_consts):
     """integrate_rk4
 
     Advances the state ``y`` in place from ``t0`` to ``t1`` with the classical
@@ -396,6 +425,7 @@ def integrate_rk4(y, t0, t1, steps, delays, heat_forces, damping, spring_consts,
         damping (ndarray[float]): phonon damping of the layers.
         spring_consts (ndarray[float]): spring constants.
         masses (ndarray[float]): masses of the layers.
+        viscous_consts (ndarray[float]): viscous constants of the springs.
 
     """
     n = y.size
@@ -407,15 +437,18 @@ def integrate_rk4(y, t0, t1, steps, delays, heat_forces, damping, spring_consts,
     h = (t1 - t0)/steps
     for step in range(steps):
         t = t0 + step*h
-        rhs(t, y, k1, delays, heat_forces, damping, spring_consts, masses)
+        rhs(t, y, k1, delays, heat_forces, damping, spring_consts, masses, viscous_consts)
         for j in range(n):
             tmp[j] = y[j] + 0.5*h*k1[j]
-        rhs(t + 0.5*h, tmp, k2, delays, heat_forces, damping, spring_consts, masses)
+        rhs(t + 0.5*h, tmp, k2, delays, heat_forces, damping, spring_consts, masses,
+            viscous_consts)
         for j in range(n):
             tmp[j] = y[j] + 0.5*h*k2[j]
-        rhs(t + 0.5*h, tmp, k3, delays, heat_forces, damping, spring_consts, masses)
+        rhs(t + 0.5*h, tmp, k3, delays, heat_forces, damping, spring_consts, masses,
+            viscous_consts)
         for j in range(n):
             tmp[j] = y[j] + h*k3[j]
-        rhs(t + h, tmp, k4, delays, heat_forces, damping, spring_consts, masses)
+        rhs(t + h, tmp, k4, delays, heat_forces, damping, spring_consts, masses,
+            viscous_consts)
         for j in range(n):
             y[j] += h/6.0*(k1[j] + 2.0*k2[j] + 2.0*k3[j] + k4[j])

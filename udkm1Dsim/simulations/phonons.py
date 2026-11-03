@@ -461,7 +461,12 @@ class PhononNum(Phonon):
 
         .. math::
 
-            m_i\ddot{x}_i = F_i^{spring} + F_i^{damp} + F_i^{heat}(t)
+            m_i\ddot{x}_i = F_i^{spring} + F_i^{damp} + F_i^{visc} + F_i^{heat}(t)
+
+        where the optional viscous force :math:`F_i^{visc}` of the strain
+        rate follows from the ``phonon_viscosity`` :math:`\eta` of the
+        layers, see
+        :func:`~udkm1Dsim.simulations.kernels.phonon_scipy.force_from_viscosity`.
 
         The numerical solution also allows for non-harmonic inter-atomic
         potentials of up to the order :math:`M`. Accordingly
@@ -541,8 +546,14 @@ class PhononNum(Phonon):
             else:
                 kernel = reference_kernel
 
+            viscosities = self.S.get_layer_property_vector('_phonon_viscosity')
+            viscous_consts = None
+            if np.any(viscosities != 0):
+                viscous_consts = reference_kernel.viscous_constants(viscosities, thicknesses)
+
             X = kernel.solve(x0, delays, heat_forces, damping, spring_consts, masses,
-                             self.ode_options, self.progress_bar, self.backend_options)
+                             self.ode_options, self.progress_bar, self.backend_options,
+                             viscous_consts=viscous_consts)
 
             # calculate the strain_map as the second spacial derivative
             # of the layer shift x(t). The result of the ode solver

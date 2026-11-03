@@ -224,10 +224,12 @@ def _static_field(i, a, mx, my, mz, ref, hx, hy, hz, strain, m, params, N):
     Ms = params.mag_saturations[i, a]
     scale = max(ref, MIN_MAG)**(params.aniso_exponents[i, a] - 2)
     fac = 2.0/Ms*scale
-    Bx = hx + fac*params.anisotropies[i, a, 0]*mx
-    By = hy + fac*params.anisotropies[i, a, 1]*my
-    Bz = hz + fac*params.anisotropies[i, a, 2]*mz \
-        - fac*params.magnetoelastic_couplings[i, a]*strain*mz
+    Bx = hx + fac*(params.anisotropies[i, a, 0]
+                   - params.magnetoelastic_couplings[i, a, 0]*strain)*mx
+    By = hy + fac*(params.anisotropies[i, a, 1]
+                   - params.magnetoelastic_couplings[i, a, 1]*strain)*my
+    Bz = hz + fac*(params.anisotropies[i, a, 2]
+                   - params.magnetoelastic_couplings[i, a, 2]*strain)*mz
     es = 2.0/(Ms*params.thicknesses[i]**2)
     if i > 0:
         aa = es*params.exch_stiffnesses[i, 0]

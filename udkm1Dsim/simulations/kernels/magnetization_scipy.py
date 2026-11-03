@@ -63,7 +63,8 @@ The state of the models differs:
 
 __all__ = ['GAMMA_E', 'MIN_MAG', 'MODELS', 'Inputs', 'MagneticParameters', 'prepare_inputs',
            'time_weights', 'interpolate_inputs', 'external_field', 'anisotropy_field',
-           'interlayer_exchange_field', 'magnetoelastic_field', 'effective_field',
+           'interlayer_exchange_field', 'magnetoelastic_field', 'magnetoelastic_stress',
+           'effective_field',
            'sublattice_exchange_field', 'transverse_sublattice_exchange_field',
            'longitudinal_field', 'exchange_relaxation_torque', 'llg_rhs', 'illg_rhs',
            'llb_rhs', 'RHS', 'integrate_rk4', 'solve']
@@ -131,7 +132,7 @@ Attributes:
     inertial_times (ndarray[float]): inertial relaxation times
         :math:`N \times P` [s].
     magnetoelastic_couplings (ndarray[float]): magnetoelastic coupling
-        constants :math:`N \times P` [J/m³].
+        vectors :math:`(b_x, b_y, b_z)` :math:`N \times P \times 3` [J/m³].
     exch_relax_rates (ndarray[float]): exchange-relaxation rates
         :math:`\lambda_\mathrm{ex}` :math:`N`, zero without exchange
         relaxation.
@@ -337,13 +338,28 @@ def magnetoelastic_field(m, ref_mags, strains, params):
 
     Magnetoelastic field of the out-of-plane strain :math:`\epsilon_{zz}` of
     the one-dimensional structure. The energy density
-    :math:`B_1 \epsilon_{zz} m_z^2` acts as an additional anisotropy along
-    :math:`z` with the same temperature scaling as the anisotropy:
 
     .. math::
 
-        \mathbf{B}_\mathrm{me} = -\frac{2 B_1 \epsilon_{zz}}{M_s}\,
-            m_\mathrm{ref}^{\kappa-2} \begin{bmatrix}0\\0\\m_z\end{bmatrix}
+        F_\mathrm{me} = \epsilon_{zz}\, m_\mathrm{ref}^{\kappa-2}
+            \sum_{k=x,y,z} b_k\, m_k^2
+
+    with the magnetoelastic coupling vector :math:`(b_x, b_y, b_z)` acts as an
+    additional strain-dependent anisotropy with the same temperature scaling
+    as the anisotropy:
+
+    .. math::
+
+        \mathbf{B}_\mathrm{me} = -\frac{1}{M_s}
+            \frac{\partial F_\mathrm{me}}{\partial \mathbf{m}}
+            = -\frac{2 \epsilon_{zz}}{M_s}\, m_\mathrm{ref}^{\kappa-2}
+            \begin{bmatrix}b_x m_x\\b_y m_y\\b_z m_z\end{bmatrix}
+
+    A scalar coupling :math:`B_1` is :math:`(0, 0, B_1)`. For a (110)
+    oriented cubic film the shear coupling :math:`b_2` of the crystal frame
+    enters as :math:`(-b_2, 0, b_2)/(2\sqrt{2})`, which gives the field of
+    :cite:t:`walz2025`. The reaction of the field on the lattice is the
+    :func:`magnetoelastic_stress`.
 
     Args:
         m (ndarray[float]): magnetization vectors :math:`N \times P \times 3`.
@@ -355,10 +371,41 @@ def magnetoelastic_field(m, ref_mags, strains, params):
         B (ndarray[float]): field :math:`N \times P \times 3` [T].
 
     """
-    B = np.zeros_like(m)
-    B[..., 2] = -2*params.magnetoelastic_couplings*strains[:, np.newaxis]/params.mag_saturations \
-        * _scaling(ref_mags, params.aniso_exponents)*m[..., 2]
-    return B
+    factor = -2*strains[:, np.newaxis]/params.mag_saturations \
+        * _scaling(ref_mags, params.aniso_exponents)
+    return factor[..., np.newaxis]*params.magnetoelastic_couplings*m
+
+
+def magnetoelastic_stress(m, ref_mags, params):
+    r"""magnetoelastic_stress
+
+    Magnetoelastic (magnetostrictive) stress of the magnetic layers, the
+    derivative of the energy density of the :func:`magnetoelastic_field`
+    with respect to the strain, summed over the sublattices :math:`a` of a
+    layer:
+
+    .. math::
+
+        \sigma_\mathrm{me} = \frac{\partial F_\mathrm{me}}
+            {\partial \epsilon_{zz}} = \sum_a m_{\mathrm{ref},a}^{\kappa_a-2}
+            \sum_{k=x,y,z} b_{a,k}\, m_{a,k}^2
+
+    It is the reaction of the magnetization on the lattice
+    (:cite:t:`suhl1998`): a positive stress contracts the layer. Since field
+    and stress derive from the same energy, the coupled dynamics of
+    magnetization and lattice conserve the total energy without damping.
+
+    Args:
+        m (ndarray[float]): magnetization vectors :math:`N \times P \times 3`.
+        ref_mags (ndarray[float]): reference magnetization :math:`N \times P`.
+        params (MagneticParameters): material parameters.
+
+    Returns:
+        sigma (ndarray[float]): stress :math:`N` [Pa].
+
+    """
+    scale = _scaling(ref_mags, params.aniso_exponents)*params.active
+    return np.einsum('np,npk,npk->n', scale, params.magnetoelastic_couplings, m**2)
 
 
 def effective_field(m, ref_mags, H_ext, strains, params):
@@ -588,7 +635,7 @@ def exchange_relaxation_torque(m_norm, B_par, alpha_par, params):
 # right-hand sides
 
 
-def llg_rhs(t, y, inputs, params):
+def llg_rhs(t, y, inputs, params, strains=None):
     r"""llg_rhs
 
     Right-hand side of the Landau-Lifshitz-Gilbert equation in its
@@ -613,13 +660,17 @@ def llg_rhs(t, y, inputs, params):
         y (ndarray[float]): flattened unit vectors :math:`N \times P \times 3`.
         inputs (Inputs): time-dependent inputs.
         params (MagneticParameters): material parameters.
+        strains (ndarray[float], optional): strains of the layers :math:`N`,
+            which replace the ``strain_map`` of the inputs, e.g. from the
+            coupled lattice dynamics. Defaults to None.
 
     Returns:
         dydt (ndarray[float]): flattened temporal derivative.
 
     """
     N, P = params.active.shape
-    H_ext, norms, _, strains = interpolate_inputs(t, inputs)
+    H_ext, norms, _, input_strains = interpolate_inputs(t, inputs)
+    strains = input_strains if strains is None else strains
     n = _normalize(y.reshape(N, P, 3))
     m = norms[..., np.newaxis]*n
     B = effective_field(m, norms, H_ext, strains, params) + sublattice_exchange_field(m, params)
@@ -630,7 +681,7 @@ def llg_rhs(t, y, inputs, params):
     return dndt.ravel()
 
 
-def illg_rhs(t, y, inputs, params):
+def illg_rhs(t, y, inputs, params, strains=None):
     r"""illg_rhs
 
     Right-hand side of the inertial Landau-Lifshitz-Gilbert equation
@@ -664,13 +715,17 @@ def illg_rhs(t, y, inputs, params):
             :math:`2 \times N \times P \times 3`.
         inputs (Inputs): time-dependent inputs.
         params (MagneticParameters): material parameters.
+        strains (ndarray[float], optional): strains of the layers :math:`N`,
+            which replace the ``strain_map`` of the inputs, e.g. from the
+            coupled lattice dynamics. Defaults to None.
 
     Returns:
         dydt (ndarray[float]): flattened temporal derivative.
 
     """
     N, P = params.active.shape
-    H_ext, norms, _, strains = interpolate_inputs(t, inputs)
+    H_ext, norms, _, input_strains = interpolate_inputs(t, inputs)
+    strains = input_strains if strains is None else strains
     state = y.reshape(2, N, P, 3)
     n = _normalize(state[0])
     v = state[1]
@@ -685,7 +740,7 @@ def illg_rhs(t, y, inputs, params):
     return (np.stack((v, dvdt))*params.active[np.newaxis, :, :, np.newaxis]).ravel()
 
 
-def llb_rhs(t, y, inputs, params):
+def llb_rhs(t, y, inputs, params, strains=None):
     r"""llb_rhs
 
     Right-hand side of the two-sublattice Landau-Lifshitz-Bloch equation in
@@ -716,13 +771,17 @@ def llb_rhs(t, y, inputs, params):
             :math:`N \times P \times 3`.
         inputs (Inputs): time-dependent inputs.
         params (MagneticParameters): material parameters.
+        strains (ndarray[float], optional): strains of the layers :math:`N`,
+            which replace the ``strain_map`` of the inputs, e.g. from the
+            coupled lattice dynamics. Defaults to None.
 
     Returns:
         dydt (ndarray[float]): flattened temporal derivative.
 
     """
     N, P = params.active.shape
-    H_ext, _, temps, strains = interpolate_inputs(t, inputs)
+    H_ext, _, temps, input_strains = interpolate_inputs(t, inputs)
+    strains = input_strains if strains is None else strains
     m = y.reshape(N, P, 3)
     eq = interpolate_tables(params.temp_grid, params.tables, temps)
     me = eq[..., TABLE['mag']]

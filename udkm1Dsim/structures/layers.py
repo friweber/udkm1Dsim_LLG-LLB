@@ -191,6 +191,8 @@ class Layer:
         spring_const (ndarray[float]): spring constant of the layer [kg/s²]
             and higher orders.
         phonon_damping (float): damping constant of phonon propagation [kg/s].
+        phonon_viscosity (float): longitudinal viscosity :math:`\eta` of the
+            strain rate :math:`\sigma = \eta\,\dot{\epsilon}` [Pa s].
         opt_pen_depth (float): optical penetration depth of the layer [m].
         opt_ref_index (ndarray[float]): optical refractive index - real
            and imagenary part :math:`n + i\kappa`.
@@ -223,8 +225,12 @@ class Layer:
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
         gilbert_damping (float): Gilbert damping parameter of the LLG.
         inertial_time (float): inertial relaxation time of the inertial LLG [s].
-        magnetoelastic_coupling (float): magnetoelastic coupling constant
-            :math:`B_1` at T=0 K [J/m³].
+        magnetoelastic_coupling (float, ndarray[float]): magnetoelastic
+            coupling constants at T=0 K [J/m³] of the energy density
+            :math:`\epsilon_{zz}\sum_k b_k m_k^2`. A scalar (or one scalar
+            per sublattice) is :math:`b_z = B_1`, a vector
+            :math:`(b_x, b_y, b_z)` per sublattice is given as
+            :math:`P \times 3` array.
         exch_relax_rate (float): dimensionless inter-sublattice
             exchange-relaxation rate :math:`\lambda_\mathrm{ex}`.
         concentration (ndarray[float]): concentrations of the sublattices.
@@ -245,6 +251,7 @@ class Layer:
         self.deb_wal_fac = kwargs.get('deb_wal_fac', 0.0)
         self.sound_vel = kwargs.get('sound_vel', 0.0*u.m/u.s)
         self.phonon_damping = kwargs.get('phonon_damping', 0.0*u.kg/u.s)
+        self.phonon_viscosity = kwargs.get('phonon_viscosity', 0.0*u.Pa*u.s)
         self.opt_pen_depth = kwargs.get('opt_pen_depth', 0.0*u.nm)
         self.opt_ref_index = kwargs.get('opt_ref_index', 0.0+0.0j)
         self.opt_ref_index_per_strain = kwargs.get('opt_ref_index_per_strain', 0.0+0.0j)
@@ -300,6 +307,7 @@ class Layer:
                    ['sound velocity', '{:.4g~P}'.format(self.sound_vel.to('meter/s'))],
                    ['spring constant', f'{self.spring_const * u.kg/u.s**2:.4g~P}'],
                    ['phonon damping', '{:.4g~P}'.format(self.phonon_damping.to('kg/s'))],
+                   ['phonon viscosity', '{:.4g~P}'.format(self.phonon_viscosity.to('Pa*s'))],
                    ['opt. pen. depth', '{:.4g~P}'.format(self.opt_pen_depth.to('nm'))],
                    ['opt. refractive index', f'{self.opt_ref_index.real:.4f} \
                     + {self.opt_ref_index.imag:.4f}i'],
@@ -517,7 +525,8 @@ class Layer:
                                         'int_heat_capacity_str', 'sub_system_coupling_str',
                                         'num_sub_systems'],
                                'phonon': ['num_sub_systems', 'int_lin_therm_exp_str', '_thickness',
-                                          '_mass_unit_area', 'spring_const', '_phonon_damping'],
+                                          '_mass_unit_area', 'spring_const', '_phonon_damping',
+                                          '_phonon_viscosity'],
                                'xray': ['num_atoms', '_area', '_mass', 'deb_wal_fac_str',
                                         '_thickness'],
                                'optical': ['_c_axis', '_opt_pen_depth', 'opt_ref_index',
@@ -750,6 +759,14 @@ class Layer:
         self._phonon_damping = phonon_damping.to_base_units().magnitude
 
     @property
+    def phonon_viscosity(self):
+        return Q_(self._phonon_viscosity, u.Pa*u.s)
+
+    @phonon_viscosity.setter
+    def phonon_viscosity(self, phonon_viscosity):
+        self._phonon_viscosity = phonon_viscosity.to_base_units().magnitude
+
+    @property
     def opt_pen_depth(self):
         return Q_(self._opt_pen_depth, u.meter).to('nanometer')
 
@@ -905,10 +922,11 @@ class Layer:
         for any per-sublattice magnetic property."""
         sizes = [np.size(getattr(self, name)) for name in
                  ('_eff_spin', '_mag_moment', '_lamda', '_gilbert_damping', '_inertial_time',
-                  '_mag_saturation', '_aniso_exponent', '_magnetoelastic_coupling')
+                  '_mag_saturation', '_aniso_exponent')
                  if hasattr(self, name)]
-        if hasattr(self, '_anisotropy'):
-            sizes.append(np.shape(self._anisotropy)[0])
+        for name in ('_anisotropy', '_magnetoelastic_coupling'):
+            if hasattr(self, name):
+                sizes.append(np.shape(getattr(self, name))[0])
         return max(sizes) if sizes else 1
 
     def check_sublattices(self):
@@ -930,8 +948,7 @@ class Layer:
             # sublattices or the atom may have changed since the initialization
             self._concentration = self._derive_concentration()
         for name in ('_eff_spin', '_mag_moment', '_lamda', '_gilbert_damping', '_inertial_time',
-                     '_mag_saturation', '_aniso_exponent', '_magnetoelastic_coupling',
-                     '_concentration'):
+                     '_mag_saturation', '_aniso_exponent', '_concentration'):
             if np.size(getattr(self, name)) not in (1, P):
                 raise ValueError('The magnetic property _{:s}_ of layer _{:s}_ has {:d} values '
                                  'but the layer has {:d} sublattices!'.format(
@@ -939,6 +956,9 @@ class Layer:
         if np.shape(self._anisotropy)[0] not in (1, P):
             raise ValueError(f'The anisotropy of layer _{self.id:s}_ must have one or {P:d} '
                              'vectors!')
+        if np.shape(self._magnetoelastic_coupling)[0] not in (1, P):
+            raise ValueError(f'The magnetoelastic coupling of layer _{self.id:s}_ must have one '
+                             f'or {P:d} entries!')
         if self._mf_exch_coupling.shape != (P, P):
             raise ValueError(f'The mean-field exchange coupling of layer _{self.id:s}_ must be a '
                              f'{P:d}x{P:d} matrix!')
@@ -1096,12 +1116,43 @@ class Layer:
 
     @property
     def magnetoelastic_coupling(self):
-        return Q_(scalar_or_array(self._magnetoelastic_coupling), u.J/u.m**3)
+        b = self._magnetoelastic_coupling
+        if np.all(b[:, 0:2] == 0):
+            # pure B_1 coupling to m_z - keep the scalar interface
+            return Q_(scalar_or_array(b[:, 2]), u.J/u.m**3)
+        return Q_(b, u.J/u.m**3)
 
     @magnetoelastic_coupling.setter
     def magnetoelastic_coupling(self, magnetoelastic_coupling):
-        self._magnetoelastic_coupling = sublattice_array(magnetoelastic_coupling,
-                                                         'magnetoelastic_coupling')
+        r"""Magnetoelastic coupling constants of the energy density
+
+        .. math::
+
+            F_\mathrm{me} = \epsilon_{zz} \sum_{k=x,y,z} b_k\, m_k^2
+
+        of the out-of-plane strain :math:`\epsilon_{zz}` [J/m³]. A scalar or
+        a one-dimensional list of one scalar per sublattice sets
+        :math:`b_z = B_1` with :math:`b_x = b_y = 0`. A two-dimensional
+        :math:`P \times 3` array sets the vector :math:`(b_x, b_y, b_z)` of
+        every sublattice, e.g. ``[[-b, 0, b]]`` for a single sublattice."""
+        if isinstance(magnetoelastic_coupling, Q_):
+            b = np.asarray(magnetoelastic_coupling.to_base_units().magnitude, dtype=float)
+        elif isinstance(magnetoelastic_coupling, (list, tuple)):
+            b = np.array([[v.to_base_units().magnitude if isinstance(v, Q_) else v for v in row]
+                          if isinstance(row, (list, tuple, np.ndarray, Q_))
+                          else (row.to_base_units().magnitude if isinstance(row, Q_) else row)
+                          for row in magnetoelastic_coupling], dtype=float)
+        else:
+            b = np.asarray(magnetoelastic_coupling, dtype=float)
+        if b.ndim <= 1:
+            bz = sublattice_array(b, 'magnetoelastic_coupling')
+            b = np.zeros((len(bz), 3))
+            b[:, 2] = bz
+        elif b.ndim != 2 or b.shape[1] != 3 or b.shape[0] == 0:
+            raise ValueError('The magnetoelastic coupling must be a scalar, a list of one '
+                             'scalar per sublattice or a Px3 array with P being the number of '
+                             'sublattices!')
+        self._magnetoelastic_coupling = b
 
     @property
     def exch_relax_rate(self):
@@ -1213,6 +1264,8 @@ class AmorphousLayer(Layer):
         spring_const (ndarray[float]): spring constant of the layer [kg/s²]
             and higher orders.
         phonon_damping (float): damping constant of phonon propagation [kg/s].
+        phonon_viscosity (float): longitudinal viscosity :math:`\eta` of the
+            strain rate :math:`\sigma = \eta\,\dot{\epsilon}` [Pa s].
         opt_pen_depth (float): optical penetration depth of the layer [m].
         opt_ref_index (ndarray[float]): optical refractive index - real
            and imagenary part :math:`n + i\kappa`.
@@ -1245,8 +1298,12 @@ class AmorphousLayer(Layer):
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
         gilbert_damping (float): Gilbert damping parameter of the LLG.
         inertial_time (float): inertial relaxation time of the inertial LLG [s].
-        magnetoelastic_coupling (float): magnetoelastic coupling constant
-            :math:`B_1` at T=0 K [J/m³].
+        magnetoelastic_coupling (float, ndarray[float]): magnetoelastic
+            coupling constants at T=0 K [J/m³] of the energy density
+            :math:`\epsilon_{zz}\sum_k b_k m_k^2`. A scalar (or one scalar
+            per sublattice) is :math:`b_z = B_1`, a vector
+            :math:`(b_x, b_y, b_z)` per sublattice is given as
+            :math:`P \times 3` array.
         exch_relax_rate (float): dimensionless inter-sublattice
             exchange-relaxation rate :math:`\lambda_\mathrm{ex}`.
         concentration (ndarray[float]): concentrations of the sublattices.
@@ -1373,6 +1430,8 @@ class UnitCell(Layer):
         spring_const (ndarray[float]): spring constant of the layer [kg/s²]
             and higher orders.
         phonon_damping (float): damping constant of phonon propagation [kg/s].
+        phonon_viscosity (float): longitudinal viscosity :math:`\eta` of the
+            strain rate :math:`\sigma = \eta\,\dot{\epsilon}` [Pa s].
         opt_pen_depth (float): optical penetration depth of the layer [m].
         opt_ref_index (ndarray[float]): optical refractive index - real
            and imagenary part :math:`n + i\kappa`.
@@ -1408,8 +1467,12 @@ class UnitCell(Layer):
         mag_saturation (float): saturation magnetization at 0 K [J/T/m³].
         gilbert_damping (float): Gilbert damping parameter of the LLG.
         inertial_time (float): inertial relaxation time of the inertial LLG [s].
-        magnetoelastic_coupling (float): magnetoelastic coupling constant
-            :math:`B_1` at T=0 K [J/m³].
+        magnetoelastic_coupling (float, ndarray[float]): magnetoelastic
+            coupling constants at T=0 K [J/m³] of the energy density
+            :math:`\epsilon_{zz}\sum_k b_k m_k^2`. A scalar (or one scalar
+            per sublattice) is :math:`b_z = B_1`, a vector
+            :math:`(b_x, b_y, b_z)` per sublattice is given as
+            :math:`P \times 3` array.
         exch_relax_rate (float): dimensionless inter-sublattice
             exchange-relaxation rate :math:`\lambda_\mathrm{ex}`.
         concentration (ndarray[float]): concentrations of the sublattices.

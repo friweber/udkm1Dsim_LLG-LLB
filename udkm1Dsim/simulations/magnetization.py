@@ -28,6 +28,7 @@ __docformat__ = 'restructuredtext'
 import warnings
 from os import path
 from time import time
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -697,7 +698,7 @@ class Magnetization(Simulation):
             thicknesses=per_layer('_thickness'),
             gilbert_dampings=per_sublattice('_gilbert_damping', 0.0),
             inertial_times=per_sublattice('_inertial_time', 0.0),
-            magnetoelastic_couplings=per_sublattice('_magnetoelastic_coupling', 0.0),
+            magnetoelastic_couplings=per_sublattice('_magnetoelastic_coupling', 0.0, (3,)),
             exch_relax_rates=per_layer('_exch_relax_rate')*float(bool(exchange_relaxation)),
             concentrations=per_sublattice('_concentration', 1.0),
             temp_grid=temp_grid,
@@ -992,6 +993,42 @@ class LLG(Magnetization):
 
         """
         t1 = time()
+        setup = self.setup(delays, mag_norm_map=mag_norm_map, temp_map=temp_map, H_ext=H_ext,
+                           init_mag=init_mag, strain_map=strain_map, **kwargs)
+        mag_map = self.solve(self.model, setup.init_state, setup.inputs, setup.params,
+                             setup.backend_options)
+
+        maps = self.embed_magnetization(mag_map, setup.is_magnetic, setup.L, setup.params)
+        self.disp_message(f'Elapsed time for _{type(self).__name__:s}_: {time()-t1:f} s')
+
+        return maps
+
+    def setup(self, delays, mag_norm_map=None, temp_map=None, H_ext=np.array([0, 0, 0]),
+              init_mag=[], strain_map=None, **kwargs):
+        r"""setup
+
+        Prepares everything the kernels need to solve the model - the initial
+        state, the time-dependent inputs and the parameters of the magnetic
+        layers - see :meth:`calc_magnetization_map` for the arguments. It is
+        shared with the coupled
+        :class:`~udkm1Dsim.simulations.magnetoelastic.MagnetoElastic`
+        simulations.
+
+        Args:
+            delays (ndarray[Quantity]): delays range of simulation [s].
+            mag_norm_map (ndarray[float], optional): magnetization norm map.
+            temp_map (ndarray[float], optional): temperature map.
+            H_ext (ndarray[float], optional): external magnetic field [T].
+            init_mag (ndarray[float], optional): initial magnetization.
+            strain_map (ndarray[float], optional): strain map.
+            **kwargs: model-specific options, see :class:`iLLG`.
+
+        Returns:
+            setup (SimpleNamespace): ``init_state``, ``inputs``, ``params``,
+            ``is_magnetic``, ``L``, ``backend_options`` and the ``temps`` of
+            the magnetic layers (None for the LLG).
+
+        """
         delays = self.parse_delays(delays)
         M = len(delays)
         L = self.S.get_number_of_layers()
@@ -1031,12 +1068,9 @@ class LLG(Magnetization):
             strain_map=None if strain_map is None else strain_map[:, is_magnetic])
         init_state = self.get_initial_state(init_dir[is_magnetic], inputs, params, is_magnetic,
                                             **kwargs)
-        mag_map = self.solve(self.model, init_state, inputs, params)
-
-        maps = self.embed_magnetization(mag_map, is_magnetic, L, params)
-        self.disp_message(f'Elapsed time for _{type(self).__name__:s}_: {time()-t1:f} s')
-
-        return maps
+        return SimpleNamespace(init_state=init_state, inputs=inputs, params=params,
+                               is_magnetic=is_magnetic, L=L,
+                               backend_options=self.backend_options, temps=None)
 
     def check_parameters(self, params):
         """check_parameters
@@ -1398,6 +1432,43 @@ class LLB(Magnetization):
 
         """
         t1 = time()
+        setup = self.setup(delays, temp_map, H_ext=H_ext, init_mag=init_mag,
+                           strain_map=strain_map, exchange_relaxation=exchange_relaxation)
+        mag_map = self.solve(self.model, setup.init_state, setup.inputs, setup.params,
+                             setup.backend_options)
+        self.check_demagnetization_collapse(mag_map, setup.temps, setup.params)
+
+        maps = self.embed_magnetization(mag_map, setup.is_magnetic, setup.L, setup.params)
+        self.disp_message(f'Elapsed time for _LLB_: {time()-t1:f} s')
+
+        return maps
+
+    def setup(self, delays, temp_map, H_ext=np.array([0, 0, 0]), init_mag=[], strain_map=None,
+              exchange_relaxation=False):
+        r"""setup
+
+        Prepares everything the kernels need to solve the LLB - the initial
+        state, the time-dependent inputs and the parameters of the magnetic
+        layers - see :meth:`calc_magnetization_map` for the arguments. It is
+        shared with the coupled
+        :class:`~udkm1Dsim.simulations.magnetoelastic.MagnetoElastic`
+        simulations.
+
+        Args:
+            delays (ndarray[Quantity]): delays range of simulation [s].
+            temp_map (ndarray[float]): spatio-temporal temperature map.
+            H_ext (ndarray[float], optional): external magnetic field [T].
+            init_mag (ndarray[float], optional): initial magnetization.
+            strain_map (ndarray[float], optional): strain map.
+            exchange_relaxation (boolean, optional): add the
+                exchange-relaxation torque. Defaults to False.
+
+        Returns:
+            setup (SimpleNamespace): ``init_state``, ``inputs``, ``params``,
+            ``is_magnetic``, ``L``, ``backend_options`` and the ``temps``
+            :math:`M \times N` of the magnetic layers.
+
+        """
         delays = self.parse_delays(delays)
         M = len(delays)
         L = self.S.get_number_of_layers()
@@ -1437,13 +1508,9 @@ class LLB(Magnetization):
             self.disp_message('Exchange relaxation requires a fixed time step - integrating '
                               'with rk4 and a step of 1 fs.')
 
-        mag_map = self.solve(self.model, init_state, inputs, params, backend_options)
-        self.check_demagnetization_collapse(mag_map, temps[:, is_magnetic], params)
-
-        maps = self.embed_magnetization(mag_map, is_magnetic, L, params)
-        self.disp_message(f'Elapsed time for _LLB_: {time()-t1:f} s')
-
-        return maps
+        return SimpleNamespace(init_state=init_state, inputs=inputs, params=params,
+                               is_magnetic=is_magnetic, L=L, backend_options=backend_options,
+                               temps=temps[:, is_magnetic])
 
     def check_demagnetization_collapse(self, mag_map, temps, params):
         r"""check_demagnetization_collapse

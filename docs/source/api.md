@@ -11,6 +11,7 @@ heat
 kernels
 phonons
 magnetization
+magnetoelastic
 xrays
 helpers
 ```

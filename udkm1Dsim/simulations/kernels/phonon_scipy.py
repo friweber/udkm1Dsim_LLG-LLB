@@ -41,7 +41,8 @@ first-order system for the shifts and velocities by
 
 """
 
-__all__ = ['solve', 'odefunc', 'force_from_spring', 'force_from_heat', 'force_from_damping']
+__all__ = ['UNIT_AREA', 'solve', 'odefunc', 'force_from_spring', 'force_from_heat',
+           'force_from_damping', 'viscous_constants', 'force_from_viscosity']
 
 __docformat__ = 'restructuredtext'
 
@@ -51,9 +52,13 @@ from tqdm.auto import tqdm
 
 from ...helpers import finderb
 
+# unit area to which the masses and spring constants of the layers are
+# normalized [m²], see Layer.mass_unit_area
+UNIT_AREA = 1e-20
+
 
 def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
-          progress_bar=False, backend_options=None):
+          progress_bar=False, backend_options=None, viscous_consts=None):
     r"""solve
 
     Solves the equations of motion of the linear chain for all layers by
@@ -75,6 +80,9 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
         backend_options (dict, optional): options of the kernel, unused by
             this one, which is configured through ``ode_options``. Defaults to
             None.
+        viscous_consts (ndarray[float], optional): viscous constants of the
+            springs :math:`L` [kg/s], see :func:`viscous_constants`. Defaults
+            to None for no viscosity.
 
     Returns:
         X (ndarray[float]): shifts and velocities :math:`M \times 2L` at the
@@ -97,7 +105,8 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
         odefunc,
         [delays[0], delays[-1]],
         np.asarray(x0, dtype=float),
-        args=(delays, heat_forces, damping, spring_consts, masses, L, pbar, state),
+        args=(delays, heat_forces, damping, spring_consts, masses, L, pbar, state,
+              viscous_consts),
         t_eval=delays,
         **ode_options)
 
@@ -111,7 +120,7 @@ def solve(x0, delays, heat_forces, damping, spring_consts, masses, ode_options,
 
 
 def odefunc(t, X, delays, heat_forces, damping, spring_consts, masses, L, pbar=None,
-            state=None):
+            state=None, viscous_consts=None):
     r"""odefunc
 
     Right-hand side of the equations of motion. The state
@@ -136,6 +145,8 @@ def odefunc(t, X, delays, heat_forces, damping, spring_consts, masses, L, pbar=N
         L (int): number of layers.
         pbar (tqdm, optional): tqdm progressbar.
         state (list[float], optional): state variables for progress bar.
+        viscous_consts (ndarray[float], optional): viscous constants of the
+            springs :math:`L` [kg/s], see :func:`force_from_viscosity`.
 
     Returns:
         X_prime (ndarray[float]): velocities and accelerations of the layers.
@@ -159,7 +170,10 @@ def odefunc(t, X, delays, heat_forces, damping, spring_consts, masses, L, pbar=N
     # accelerations = derivative of velocities
     X_prime[L:] = (force_from_damping(v, damping, masses)
                    + force_from_spring(np.r_[np.diff(x), 0], np.r_[0, np.diff(x)], spring_consts)
-                   + heat_forces[:, finderb(t, delays)].squeeze())/masses
+                   + heat_forces[:, finderb(t, delays)].squeeze())
+    if viscous_consts is not None:
+        X_prime[L:] += force_from_viscosity(v, viscous_consts)
+    X_prime[L:] /= masses
     # velocities = derivative of positions
     X_prime[0:L] = v
 
@@ -260,3 +274,53 @@ def force_from_damping(v, damping, masses):
 
     """
     return masses*damping*v
+
+
+def viscous_constants(viscosities, thicknesses):
+    r"""viscous_constants
+
+    Viscous constants :math:`c_i = A\, \eta_i / d_i` of the springs of the
+    linear chain from the longitudinal viscosities :math:`\eta_i` [Pa s] and
+    thicknesses :math:`d_i` of the layers, normalized to the
+    :data:`UNIT_AREA` :math:`A` of the masses. A viscosity adds the stress
+    :math:`\sigma_i = \eta_i \dot{\epsilon}_i` of the strain rate, which -
+    unlike the ``phonon_damping`` - does not damp a rigid translation of the
+    chain and is the damping of the lattice used by :cite:t:`suhl1998`.
+
+    Args:
+        viscosities (ndarray[float]): viscosities of the layers :math:`L`
+            [Pa s].
+        thicknesses (ndarray[float]): thicknesses of the layers :math:`L` [m].
+
+    Returns:
+        viscous_consts (ndarray[float]): viscous constants :math:`L` [kg/s].
+
+    """
+    return UNIT_AREA*np.asarray(viscosities, dtype=float)/np.asarray(thicknesses, dtype=float)
+
+
+def force_from_viscosity(v, viscous_consts):
+    r"""force_from_viscosity
+
+    Force of the viscous stress :math:`\sigma_i = \eta_i \dot{\epsilon}_i`
+    acting on each mass
+
+    .. math::
+
+        F_i^{visc} = c_i(\dot{x}_{i+1}-\dot{x}_i) - c_{i-1}(\dot{x}_i-\dot{x}_{i-1})
+
+    with the viscous constants :math:`c_i` of :func:`viscous_constants`. As
+    for the springs, :math:`c_i` connects the layers :math:`i` and
+    :math:`i+1` and the last layer has a free end.
+
+    Args:
+        v (ndarray[float]): velocities of the layers [m/s].
+        viscous_consts (ndarray[float]): viscous constants :math:`L` [kg/s].
+
+    Returns:
+        F (ndarray[float]): viscous force :math:`L` [N].
+
+    """
+    dv = np.diff(v)
+    return force_from_spring(np.r_[dv, 0], np.r_[0, dv],
+                             np.reshape(np.asarray(viscous_consts, dtype=float), (-1, 1)))

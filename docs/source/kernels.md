@@ -78,3 +78,12 @@
     :members:
     :inherited-members:
 ```
+
+## `simulations.kernels.magnetoelastic_scipy`
+
+```{eval-rst}
+.. automodule:: udkm1Dsim.simulations.kernels.magnetoelastic_scipy
+    :show-inheritance:
+    :members:
+    :inherited-members:
+```

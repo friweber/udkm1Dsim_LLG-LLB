@@ -43,3 +43,6 @@ coverage.xml
 
 # nox
 .nox
+__pycache__/
+*.nbi
+*.nbc

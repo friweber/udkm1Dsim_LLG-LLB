@@ -10,6 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Vacuum added by [#204] closing [#202]
+- `MagnetoElastic` simulation of the two-way magnetoelastic interaction: the
+  magnetization (`LLG`, `iLLG` or `LLB`) and the linear chain of `PhononNum`
+  are integrated as one system (`kernels.magnetoelastic_scipy`). The strain of
+  the chain enters the magnetoelastic field and the magnetoelastic stress
+  of the magnetization drives the chain. Field and stress derive from the same
+  energy, so the coupled dynamics conserve the energy without damping and the
+  magnetoelastic damping of Suhl (1998) - the radiation of sound and its
+  dissipation by the lattice - follows from the simulation instead of an
+  enlarged Gilbert damping. With `PhononNum.only_heat` the lattice follows the
+  magnetization quasi-statically. `back_action=False` reproduces the one-way
+  coupling
+- `magnetoelastic_coupling` of the layers accepts a vector `(b_x, b_y, b_z)`
+  per sublattice (`P x 3`) of the energy density `eps_zz sum_k b_k m_k^2`,
+  e.g. `(-b2, 0, b2)/(2 sqrt(2))` for the shear coupling of a (110) oriented
+  cubic film as in Walz et al., APL 127, 052406 (2025). A scalar remains the
+  coupling `B_1` to `m_z`
+- `kernels.magnetization_scipy.magnetoelastic_stress`, the reaction of the
+  magnetoelastic field on the lattice
+- new layer property `phonon_viscosity` [Pa s] adding the stress of the strain
+  rate to the phonon simulations in both backends
+  (`kernels.phonon_scipy.force_from_viscosity`)
+- `LLG.setup` and `LLB.setup` preparing the initial state, inputs and
+  parameters of the kernels, shared by the magnetization and the
+  magnetoelastic simulations
 - example for XrayKin added by [#204]
 - superstrate introduced by [#204] closing [#134]
 - enable automatic numerical integration of layer properties if sympy fails ([#198]) replacing [#110] and closing issue [#109] and [#108]
