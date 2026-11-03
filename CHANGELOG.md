@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - new layer property `phonon_viscosity` [Pa s] adding the stress of the strain
   rate to the phonon simulations in both backends
   (`kernels.phonon_scipy.force_from_viscosity`)
+- `PolarMOKE` simulation of the polar magneto-optical Kerr rotation and
+  ellipticity and of the reflectivity at normal incidence from the depth
+  profiles of the magnetization and strain: both circularly polarized
+  eigenmodes are propagated through the stack by characteristic matrices
+  (Višňovský) with the new layer property `voigt_constant` and the
+  `opt_ref_index` and `opt_ref_index_per_strain` of the layers
 - `LLG.setup` and `LLB.setup` preparing the initial state, inputs and
   parameters of the kernels, shared by the magnetization and the
   magnetoelastic simulations

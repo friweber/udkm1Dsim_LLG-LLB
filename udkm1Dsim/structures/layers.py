@@ -170,6 +170,7 @@ class Layer:
         opt_pen_depth (float): optical penetration depth.
         opt_ref_index (float): refractive index.
         opt_ref_index_per_strain (float): change of refractive index per strain.
+        voigt_constant (complex): magneto-optical Voigt constant :math:`Q`.
         heat_capacity (float): heat capacity.
         therm_cond (float): thermal conductivity.
         lin_therm_exp (float): linear thermal expansion.
@@ -199,6 +200,9 @@ class Layer:
         opt_ref_index_per_strain (ndarray[float]): optical refractive
            index change per strain - real and imagenary part
            :math:`\frac{d n}{d \eta} + i\frac{d \kappa}{d \eta}`.
+        voigt_constant (complex): magneto-optical Voigt constant :math:`Q`
+           of the off-diagonal dielectric tensor element
+           :math:`\varepsilon_{xy} = i\,\varepsilon_{xx}\,Q\,m_z`.
         therm_cond (list[@lambda]): list of T-dependent thermal conductivity
             [W/(m K)].
         lin_therm_exp (list[@lambda]): list of T-dependent linear thermal
@@ -255,6 +259,7 @@ class Layer:
         self.opt_pen_depth = kwargs.get('opt_pen_depth', 0.0*u.nm)
         self.opt_ref_index = kwargs.get('opt_ref_index', 0.0+0.0j)
         self.opt_ref_index_per_strain = kwargs.get('opt_ref_index_per_strain', 0.0+0.0j)
+        self.voigt_constant = kwargs.get('voigt_constant', 0.0+0.0j)
         self.heat_capacity = kwargs.get('heat_capacity', 0.0)
         self.therm_cond = kwargs.get('therm_cond', 0.0)
         self.lin_therm_exp = kwargs.get('lin_therm_exp', 0.0)
@@ -313,6 +318,8 @@ class Layer:
                     + {self.opt_ref_index.imag:.4f}i'],
                    ['opt. ref. index/strain', f'{self.opt_ref_index_per_strain.real:.4f} \
                     + {self.opt_ref_index_per_strain.imag:.4f}i'],
+                   ['Voigt constant', f'{complex(self.voigt_constant).real:.4g} \
+                    + {complex(self.voigt_constant).imag:.4g}i'],
                    ['thermal conduct.', ' W/(m K)\n'.join(self.therm_cond_str) + ' W/(m K)'],
                    ['linear thermal expansion', '\n'.join(self.lin_therm_exp_str)],
                    ['heat capacity', ' J/(kg K)\n'.join(self.heat_capacity_str) + ' J/(kg K)'],
@@ -530,7 +537,7 @@ class Layer:
                                'xray': ['num_atoms', '_area', '_mass', 'deb_wal_fac_str',
                                         '_thickness'],
                                'optical': ['_c_axis', '_opt_pen_depth', 'opt_ref_index',
-                                           'opt_ref_index_per_strain'],
+                                           'opt_ref_index_per_strain', 'voigt_constant'],
                                'magnetic': ['_thickness', '_magnetization', 'magnetization',
                                             '_eff_spin', '_curie_temp', '_mf_exch_coupling',
                                             '_mag_moment', '_aniso_exponent', '_anisotropy',

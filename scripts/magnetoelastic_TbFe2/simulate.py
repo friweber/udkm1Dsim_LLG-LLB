@@ -26,14 +26,16 @@ K_z = -mu0*Ms**2/2    # shape anisotropy of the film
 H_ext = np.r_[0, 0, 1.3]  # T, out of plane
 coupling = np.array([[-b2, 0.0, b2]])/(2*np.sqrt(2))
 d_probe = 18e-9
-F_abs = 1.0           # absorbed fluence [mJ/cm^2]
+F_abs = 2.0           # absorbed fluence [mJ/cm^2], ~0.45 % surface strain
 dz = 2                # layer thickness [nm]
 
 
-def make(id, rho, v, cp, kappa, alpha, magnetic=False, thickness=dz, pen=np.inf):
+def make(id, rho, v, cp, kappa, alpha, magnetic=False, thickness=dz, pen=np.inf,
+         N=1.0, Q=0.0):
     props = dict(heat_capacity=cp*u.J/u.kg/u.K, therm_cond=kappa*u.W/u.m/u.K,
                  lin_therm_exp=alpha, sound_vel=v*u.nm/u.ps,
-                 opt_pen_depth=pen*u.nm, phonon_viscosity=0*u.Pa*u.s)
+                 opt_pen_depth=pen*u.nm, phonon_viscosity=0*u.Pa*u.s,
+                 opt_ref_index=N, voigt_constant=Q)
     if magnetic:
         props.update(eff_spin=np.inf, curie_temp=700*u.K, lamda=0.05,
                      mag_moment=1*u.bohr_magneton, aniso_exponent=2,
@@ -45,9 +47,11 @@ def make(id, rho, v, cp, kappa, alpha, magnetic=False, thickness=dz, pen=np.inf)
                              atom=atom, **props)
 
 
-TbFe2 = make('TbFe2', 9060, 3.94, 330, 10.5, 22e-6, magnetic=True, pen=18)
-Nb = make('Nb', 8570, 5.10, 265, 53.7, 7.3e-6, pen=18)
-sapphire = make('Al2O3', 3980, 11.10, 775, 40.0, 5.4e-6, thickness=4)
+# optical constants at the 400 nm probe: N = n + ik and the Voigt constant Q
+TbFe2 = make('TbFe2', 9060, 3.94, 330, 10.5, 22e-6, magnetic=True, pen=18,
+             N=2.75 + 2.90j, Q=0.006 - 0.011j)
+Nb = make('Nb', 8570, 5.10, 265, 53.7, 7.3e-6, pen=18, N=2.0 + 3.0j)
+sapphire = make('Al2O3', 3980, 11.10, 775, 40.0, 5.4e-6, thickness=4, N=1.79)
 
 S = ud.Structure('TbFe2(110)/Nb/Al2O3')
 S.add_sub_structure(TbFe2, 450//dz)
@@ -57,7 +61,8 @@ L = S.get_number_of_layers()
 n_mag = 450//dz
 z = S.get_distances_of_layers(False)[1]  # centers [m]
 
-delays = np.r_[-10:400:0.5]*u.ps
+delays = np.r_[-10:400:0.25]*u.ps
+ALPHAS = (0.1, 0.5, 2.0)
 t = delays.to('ps').magnitude
 
 # ---------------------------------------------------------------- heat
@@ -80,8 +85,10 @@ print(f'equilibrium m_z = {mz0:.3f}, theta = {np.degrees(theta0):.1f} deg')
 weights = np.exp(-z[:n_mag]/d_probe)
 weights /= weights.sum()
 
-results = {'t': t, 'z': z, 'n_mag': n_mag, 'temp_map': temp_map}
-for alpha in (0.1, 2.0):
+moke = ud.PolarMOKE(S, True, 400*u.nm, save_data=False, disp_messages=False)
+results = {'t': t, 'z': z, 'n_mag': n_mag, 'temp_map': temp_map,
+           'moke_sensitivity': moke.sensitivity()}
+for alpha in ALPHAS:
     TbFe2.gilbert_damping = alpha
     for back in (False, True):
         opts = dict(force_recalc=True, save_data=False, disp_messages=False,
@@ -98,6 +105,11 @@ for alpha in (0.1, 2.0):
         results[key + '_mz'] = mz
         results[key + '_strain'] = res['strain_map'][:, :n_mag]
         results[key + '_stress'] = res['stress_map'][:, :n_mag]
+        # polar MOKE of the circular modes through the strained stack
+        mag_z = np.zeros((len(t), L))
+        mag_z[:, :n_mag] = mz
+        signals = moke.calc_signals(mag_z=mag_z, strain_map=res['strain_map'])
+        results[key + '_kerr'] = signals['kerr']
         print(f'{key}: {time.time()-t0:.1f} s, probe mz range '
               f'{np.ptp(mz @ weights):.4f}')
 np.savez(OUT, **results)

@@ -12,6 +12,7 @@ kernels
 phonons
 magnetization
 magnetoelastic
+magnetooptics
 xrays
 helpers
 ```
