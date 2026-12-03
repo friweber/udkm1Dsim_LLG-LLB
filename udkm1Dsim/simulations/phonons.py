@@ -385,6 +385,14 @@ class PhononNum(Phonon):
         only_heat (boolean): true when including only thermal expansion without
             coherent phonon dynamics.
         backend (str): ode solver backend - either default scipy or numba.
+        n_pml (int): number of layers of the perfectly matched layer (PML)
+            below the sample, a continuation of the last layer that absorbs
+            the outgoing sound with the auxiliary fields of the discrete PML
+            of :cite:t:`chern2019`. Defaults to 0, i.e. no PML.
+        pml_strength (float): largest damping of the PML in units of the
+            eigenfrequency of the last layer. Defaults to 1.
+        pml_order (int): order of the polynomial ramp of the damping into the
+            PML, 0 for a constant damping. Defaults to 2.
 
     Attributes:
         S (Structure): sample structure to calculate simulations on.
@@ -397,6 +405,14 @@ class PhononNum(Phonon):
         only_heat (boolean): true when including only thermal expansion without
             coherent phonon dynamics.
         backend (str): ode solver backend - either default scipy or numba.
+        n_pml (int): number of layers of the perfectly matched layer (PML)
+            below the sample, a continuation of the last layer that absorbs
+            the outgoing sound with the auxiliary fields of the discrete PML
+            of :cite:t:`chern2019`. Defaults to 0, i.e. no PML.
+        pml_strength (float): largest damping of the PML in units of the
+            eigenfrequency of the last layer. Defaults to 1.
+        pml_order (int): order of the polynomial ramp of the damping into the
+            PML, 0 for a constant damping. Defaults to 2.
         ode_options (dict): options for scipy solve_ivp ode solver with the
             absolute tolerance ``atol`` of 1 pm for the shifts of the layers
             by default. The numba backend uses ``rtol``, ``atol``,
@@ -406,11 +422,14 @@ class PhononNum(Phonon):
 
     _title = "Numerical Phonon simulation"
 
-    _init_options = ("backend",)
+    _init_options = ("backend", "n_pml", "pml_strength", "pml_order")
 
     def __init__(self, S, force_recalc, **kwargs):
         super().__init__(S, force_recalc, **kwargs)
         self.backend = kwargs.get("backend", "scipy")
+        self.n_pml = kwargs.get("n_pml", 0)
+        self.pml_strength = kwargs.get("pml_strength", 1.0)
+        self.pml_order = kwargs.get("pml_order", 2)
         self.ode_options = {
             "method": "RK45",
             "first_step": None,
@@ -421,19 +440,34 @@ class PhononNum(Phonon):
 
     def _property_rows(self):
         """[parameter, value] rows of the simulation properties"""
-        return super()._property_rows() + [["backend", self.backend]]
+        return super()._property_rows() + [
+            ["backend", self.backend],
+            [
+                "PML",
+                f"{self.n_pml} layers, strength {self.pml_strength}, order {self.pml_order}"
+                if self.n_pml
+                else "none",
+            ],
+        ]
 
     def _parameters(self):
         """dict of the parameters of the simulation"""
         return {
             **super()._parameters(),
             "backend": self.backend,
+            "n_pml": self.n_pml,
+            "pml_strength": self.pml_strength,
+            "pml_order": self.pml_order,
             "ode_options": dict(self.ode_options),
         }
 
     def _hash_params(self):
         """parameters of the simulation for its hash"""
-        return super()._hash_params() + [self.ode_options]
+        params = super()._hash_params() + [self.ode_options]
+        if self.n_pml:
+            # a sample without PML keeps its former hash
+            params.append(("pml", self.n_pml, self.pml_strength, self.pml_order))
+        return params
 
     def get_strain_map(self, delays, temp_map, delta_temp_map=None):
         """get_strain_map
@@ -571,6 +605,14 @@ class PhononNum(Phonon):
                     "The phonon_damping of the layers must not be negative, as it acts as "
                     "dashpot on the rate of deformation between neighbouring layers!"
                 )
+            pml = None
+            if self.n_pml > 0:
+                # continue the chain by the PML, which is not heated
+                masses, spring_consts, damping, pml = phonon_scipy.build_pml(
+                    masses, spring_consts, damping, self.n_pml, self.pml_strength, self.pml_order
+                )
+                sticks = np.hstack([sticks, np.zeros([np.size(sticks, 0), self.n_pml])])
+                x0 = np.zeros([4 * len(masses)])  # shifts, velocities and auxiliary fields
             force_from_heat = phonon_scipy.force_from_heat(sticks, spring_consts)
 
             if self.backend == "numba":
@@ -587,17 +629,23 @@ class PhononNum(Phonon):
                 masses,
                 self.ode_options,
                 self.progress_bar,
+                pml=pml,
             )
 
             # calculate the strain_map as the second spacial derivative
             # of the layer shift x(t). The result of the ode solver
             # contains x(t) = X(:,1:N) and v(t) = X(:,N+1:end) the
             # positions and velocities of the layers, respectively.
-            temp = np.diff(X[:, 0:L], 1, 1)
-            strain_map = np.zeros([temp.shape[0], temp.shape[1] + 1])
-            strain_map[:, :-1] = temp
-            strain_map = strain_map / np.tile(thicknesses[:], [np.size(temp, 0), 1])
-            velocities = X[:, L:]
+            if pml is None:
+                temp = np.diff(X[:, 0:L], 1, 1)
+                strain_map = np.zeros([temp.shape[0], temp.shape[1] + 1])
+                strain_map[:, :-1] = temp
+                velocities = X[:, L:]
+            else:
+                # the last layer of the sample is strained against the PML
+                strain_map = np.diff(X[:, 0 : L + 1], 1, 1)
+                velocities = X[:, len(masses) : len(masses) + L]
+            strain_map = strain_map / np.tile(thicknesses[:], [np.size(strain_map, 0), 1])
         self.disp_message(f"Elapsed time for _strain_map_: {time() - t1:f} s")
         return strain_map, sticks_sub_systems, velocities
 
@@ -615,6 +663,39 @@ class PhononNum(Phonon):
             backend = "scipy"
 
         self._backend = backend
+
+    @property
+    def n_pml(self):
+        return self._n_pml
+
+    @n_pml.setter
+    def n_pml(self, n_pml):
+        n_pml = int(n_pml)
+        if n_pml < 0:
+            raise ValueError("n_pml must not be negative!")
+        self._n_pml = n_pml
+
+    @property
+    def pml_order(self):
+        return self._pml_order
+
+    @pml_order.setter
+    def pml_order(self, pml_order):
+        pml_order = int(pml_order)
+        if pml_order < 0:
+            raise ValueError("pml_order must not be negative!")
+        self._pml_order = pml_order
+
+    @property
+    def pml_strength(self):
+        return self._pml_strength
+
+    @pml_strength.setter
+    def pml_strength(self, pml_strength):
+        pml_strength = float(pml_strength)
+        if pml_strength < 0:
+            raise ValueError("pml_strength must not be negative!")
+        self._pml_strength = pml_strength
 
 
 class PhononAna(Phonon):

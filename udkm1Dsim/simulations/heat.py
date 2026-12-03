@@ -110,6 +110,12 @@ class Heat(Simulation):
         intp_at_interface (int): number of additional spacial points at the
             interface of each layer.
         backend (str): pde solver backend - either default scipy or numba.
+        n_sink (int): number of grid points of the heat sink, a geometrically
+            graded continuation of the last layer below the sample, which
+            lets heat leave the simulated sample as into a semi-infinite
+            substrate. Defaults to 0, i.e. no heat sink.
+        sink_growth (float): ratio of consecutive grid spacings of the heat
+            sink. Defaults to 1.3.
 
     Attributes:
         S (Structure): sample structure to calculate simulations on.
@@ -124,6 +130,12 @@ class Heat(Simulation):
         intp_at_interface (int): number of additional spacial points at the
             interface of each layer.
         backend (str): pde solver backend - either default scipy or numba.
+        n_sink (int): number of grid points of the heat sink, a geometrically
+            graded continuation of the last layer below the sample, which
+            lets heat leave the simulated sample as into a semi-infinite
+            substrate. Defaults to 0, i.e. no heat sink.
+        sink_growth (float): ratio of consecutive grid spacings of the heat
+            sink. Defaults to 1.3.
         excitation (dict{ndarray[float, Quantity]}): excitation parameters
             fluence, delay_pump, pulse_width, wavelength, theta, azimuth,
             polarization, absorption, backside, bandwidth, divergence, and
@@ -183,12 +195,17 @@ class Heat(Simulation):
 
     _title = "Heat simulation"
 
-    _init_options = ("heat_diffusion", "intp_at_interface", "backend")
+    _init_options = ("heat_diffusion", "intp_at_interface", "backend", "n_sink", "sink_growth")
 
     def __init__(self, S, force_recalc, **kwargs):
         super().__init__(S, force_recalc, **kwargs)
         self.heat_diffusion = kwargs.get("heat_diffusion", False)
         self.intp_at_interface = kwargs.get("intp_at_interface", 11)
+        self.n_sink = kwargs.get("n_sink", 0)
+        self.sink_growth = kwargs.get("sink_growth", 1.3)
+        # temperatures of the heat sink at the end of the last interval of a run
+        self._keep_sink = False
+        self._sink_temp = None
         self._excitation = {
             "fluence": [],
             "delay_pump": [0],
@@ -252,6 +269,10 @@ class Heat(Simulation):
             ["backend", self.backend],
             ["interpolate at interfaces", self.intp_at_interface],
             [
+                "heat sink",
+                f"{self.n_sink} points, growth {self.sink_growth}" if self.n_sink else "none",
+            ],
+            [
                 "distances",
                 "no distance mesh is set for heat diffusion calculations"
                 if self.distances.size == 0
@@ -302,6 +323,8 @@ class Heat(Simulation):
             "heat_diffusion": self.heat_diffusion,
             "backend": self.backend,
             "intp_at_interface": self.intp_at_interface,
+            "n_sink": self.n_sink,
+            "sink_growth": self.sink_growth,
             "distances": self.distances,
             "boundary_conditions": self.boundary_conditions,
             "ode_options": dict(self.ode_options),
@@ -351,6 +374,9 @@ class Heat(Simulation):
             self.distances,
             self.ode_options,
         ]
+        if self.n_sink:
+            # a sample without heat sink keeps its former hash
+            param.append(("heat_sink", self.n_sink, self.sink_growth))
         for index in range(self.num_pulses):
             if not isinstance(self._pulse(index)["absorption"], str):
                 # the formalism depends also on the roughness and magnetization
@@ -1187,7 +1213,13 @@ class Heat(Simulation):
 
         """
         with self._profile_run():
-            return self._calc_temp_map(delays, input_init_temp)
+            # the heat sink keeps its temperatures only between the intervals of this run
+            self._keep_sink = True
+            try:
+                return self._calc_temp_map(delays, input_init_temp)
+            finally:
+                self._keep_sink = False
+                self._sink_temp = None
 
     def _calc_temp_map(self, delays, input_init_temp):
         """:meth:`calc_temp_map` in the context of a run, in which every
@@ -1398,9 +1430,11 @@ class Heat(Simulation):
         bc = self._boundary_conditions
         if bc["top_type"] == 1:
             init_temp[0, :] = bc["top_value"]
-        if bc["bottom_type"] == 1:
+        if bc["bottom_type"] == 1 and self.n_sink == 0:
+            # with a heat sink, the bottom boundary is at the end of the heat sink
             init_temp[-1, :] = bc["bottom_value"]
         d_start, _, _ = self.S._layer_distances()
+        N = len(distances)
 
         if np.any(fluence):
             # one absorption profile per pulse
@@ -1412,6 +1446,9 @@ class Heat(Simulation):
             )
         else:
             dAdz = np.zeros((len(fluence), len(distances)))
+
+        if self.n_sink > 0:
+            distances, init_temp, dAdz = self._extend_heat_sink(distances, init_temp, dAdz)
 
         # indices of the unique layers in respect to the spatial grid, so that
         # the solver can group the grid points of identical layers
@@ -1453,6 +1490,12 @@ class Heat(Simulation):
             self.progress_bar,
         )
 
+        if self.n_sink > 0:
+            # keep the heat sink for the next interval and return the sample
+            if self._keep_sink:
+                self._sink_temp = temp_map[-1, N:, :].copy()
+            temp_map = temp_map[:, :N, :]
+
         if np.any(fluence):
             self.disp_message(
                 f"Elapsed time for _heat_diffusion_ with {len(fluence):d} "
@@ -1462,6 +1505,62 @@ class Heat(Simulation):
             self.disp_message(f"Elapsed time for _heat_diffusion_: {time() - t1:f} s")
 
         return temp_map
+
+    def _extend_heat_sink(self, distances, init_temp, dAdz):
+        r"""_extend_heat_sink
+
+        Continues the spatial grid of the heat diffusion by the ``n_sink``
+        points of the heat sink below the sample. Their spacings grow
+        geometrically by ``sink_growth``, starting from the last spacing of
+        the grid, so that the heat sink reaches a depth of about
+        ``sink_growth**n_sink`` times this spacing with only ``n_sink``
+        points. They belong to the last layer, so the heat sink is a coarser
+        grid of a semi-infinite substrate of the last layer: diffusion only
+        has to resolve the heat front, whose width grows with the square root
+        of the delay. The heat sink is not excited and its far end keeps the
+        bottom boundary condition. Within :meth:`calc_temp_map` its
+        temperatures are carried from one interval of the excitation to the
+        next, while every direct call starts with a heat sink at the
+        temperature of the bottom of the sample.
+
+        Args:
+            distances (ndarray[float]): spatial grid of the sample (m).
+            init_temp (ndarray[float]): initial temperature on the grid
+                :math:`N \times K` (K).
+            dAdz (ndarray[float]): absorption profiles on the grid
+                :math:`P \times N` (1/m).
+
+        Returns:
+            (tuple):
+            - *distances (ndarray[float])* - grid including the heat sink.
+            - *init_temp (ndarray[float])* - initial temperature including the
+              heat sink.
+            - *dAdz (ndarray[float])* - absorption profiles, zero in the heat
+              sink.
+
+        """
+        distances = np.asarray(distances, dtype=float)
+        spacing = distances[-1] - distances[-2] if len(distances) > 1 else distances[-1]
+        steps = spacing * self.sink_growth ** np.arange(1, self.n_sink + 1)
+        sink = distances[-1] + np.cumsum(steps)
+        if self._sink_temp is not None and self._sink_temp.shape == (
+            self.n_sink,
+            init_temp.shape[1],
+        ):
+            sink_temp = self._sink_temp
+        else:
+            # the substrate below the sample starts at the temperature of its bottom
+            sink_temp = np.tile(init_temp[-1, :], (self.n_sink, 1))
+        if self._boundary_conditions["bottom_type"] == 1:
+            sink_temp = sink_temp.copy()
+            sink_temp[-1, :] = self._boundary_conditions["bottom_value"]
+        dAdz = np.asarray(dAdz, dtype=float)
+        pad = np.zeros(dAdz.shape[:-1] + (self.n_sink,))
+        return (
+            np.r_[distances, sink],
+            np.vstack([init_temp, sink_temp]),
+            np.concatenate([dAdz, pad], axis=-1),
+        )
 
     # ---- energy -----------------------------------------------------------------
 
@@ -1673,6 +1772,28 @@ class Heat(Simulation):
             backend = "scipy"
 
         self._backend = backend
+
+    @property
+    def n_sink(self):
+        return self._n_sink
+
+    @n_sink.setter
+    def n_sink(self, n_sink):
+        n_sink = int(n_sink)
+        if n_sink < 0:
+            raise ValueError("n_sink must not be negative!")
+        self._n_sink = n_sink
+
+    @property
+    def sink_growth(self):
+        return self._sink_growth
+
+    @sink_growth.setter
+    def sink_growth(self, sink_growth):
+        sink_growth = float(sink_growth)
+        if sink_growth < 1:
+            raise ValueError("sink_growth must be at least 1!")
+        self._sink_growth = sink_growth
 
     @property
     def excitation(self):
