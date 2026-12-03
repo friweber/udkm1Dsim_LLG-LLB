@@ -247,14 +247,17 @@ def force_from_heat(sticks, spring_consts):
 
     """
     M, L = np.shape(sticks)
+    spring_consts = np.reshape(np.asarray(spring_consts, dtype=float), (L, -1))
+    # force of the spring k_i on its stick for all delays at once, see
+    # force_from_spring: sum_j k_i^j l_i^j, the spring of the last layer is unused
+    spring_force = np.zeros([M, L - 1])
+    power = np.ones([M, L - 1])
+    for j in range(np.size(spring_consts, 1)):
+        power = power * sticks[:, 0 : L - 1]
+        spring_force += spring_consts[0 : L - 1, j] * power
     F = np.zeros([L, M])
-    # traverse time
-    for i in range(M):
-        F[:, i] = -force_from_spring(
-            np.hstack((sticks[i, 0 : L - 1], 0)),
-            np.hstack((0, sticks[i, 0 : L - 1])),
-            spring_consts,
-        )
+    F[1:, :] = spring_force.T  # the stick left of a layer pushes it to the right
+    F[:-1, :] -= spring_force.T  # and the stick right of it to the left
 
     return F
 
