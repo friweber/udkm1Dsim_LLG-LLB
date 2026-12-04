@@ -31,10 +31,12 @@ first-order system for the shifts and velocities of all layers with
 """
 
 __all__ = [
+    "build_pml",
     "force_from_damping",
     "force_from_heat",
     "force_from_spring",
     "odefunc",
+    "pml_rates",
     "solve",
     "stability_time_step",
 ]
@@ -52,7 +54,15 @@ _EXPLICIT_METHODS = ("RK23", "RK45", "DOP853")
 
 
 def solve(
-    x0, delays, force_from_heat, damping, spring_consts, masses, ode_options, progress_bar=False
+    x0,
+    delays,
+    force_from_heat,
+    damping,
+    spring_consts,
+    masses,
+    ode_options,
+    progress_bar=False,
+    pml=None,
 ):
     r"""solve
 
@@ -78,10 +88,15 @@ def solve(
             given ``max_step`` is only decreased by the stability time step.
         progress_bar (bool, optional): enable tqdm progress bar. Defaults
             to False.
+        pml (tuple, optional): damping profile ``sigma`` (1/s) of all layers
+            and eigenfrequency ``omega_0`` (1/s) of the perfectly matched
+            layer from :meth:`build_pml`. Then ``x0`` and the result contain
+            the auxiliary fields of the PML after the velocities, see
+            :meth:`pml_rates`. Defaults to None.
 
     Returns:
         X (ndarray[float]): shifts and velocities of all layers of shape
-        (M, 2L) [m, m/s].
+        (M, 2L) [m, m/s], followed by the auxiliary fields of the PML.
 
     """
     L = len(masses)
@@ -99,14 +114,14 @@ def solve(
         max_step = options.get("max_step")
         max_step = np.inf if max_step is None else max_step
         options["max_step"] = min(
-            max_step, stability_time_step(spring_consts, masses, damping=damping)
+            max_step, stability_time_step(spring_consts, masses, damping=damping, pml=pml)
         )
 
     sol = solve_ivp(
         odefunc,
         [delays[0], delays[-1]],
         x0,
-        args=(delays, force_from_heat, damping, spring_consts, masses, L, pbar, state),
+        args=(delays, force_from_heat, damping, spring_consts, masses, L, pbar, state, pml),
         t_eval=delays,
         **options,
     )
@@ -118,7 +133,17 @@ def solve(
 
 
 def odefunc(
-    t, X, delays, force_from_heat, damping, spring_consts, masses, L, pbar=None, state=None
+    t,
+    X,
+    delays,
+    force_from_heat,
+    damping,
+    spring_consts,
+    masses,
+    L,
+    pbar=None,
+    state=None,
+    pml=None,
 ):
     r"""odefunc
 
@@ -145,9 +170,12 @@ def odefunc(
         pbar (tqdm, None): tqdm progressbar or None if disabled.
         state (list[float], None): last updated delay and update interval
             of the progress bar or None if disabled.
+        pml (tuple, None): damping profile and eigenfrequency of the
+            perfectly matched layer, see :meth:`build_pml`, or None.
 
     Returns:
-        X_prime (ndarray[float]): velocities and accelerations of masses.
+        X_prime (ndarray[float]): velocities and accelerations of masses,
+        followed by the rates of the auxiliary fields of the PML.
 
     """
     if pbar is not None:
@@ -163,13 +191,13 @@ def odefunc(
 
     # start with the actual ode function
     x = X[0:L]
-    v = X[L:]
+    v = X[L : 2 * L]
 
     # the output must be a column vector
-    X_prime = np.zeros([2 * L])
+    X_prime = np.zeros(np.size(X))
 
     # accelerations = derivative of velocities
-    X_prime[L:] = (
+    X_prime[L : 2 * L] = (
         force_from_damping(v, damping)
         + force_from_spring(np.r_[np.diff(x), 0], np.r_[0, np.diff(x)], spring_consts)
         + force_from_heat[:, finderb(t, delays)].squeeze()
@@ -178,7 +206,115 @@ def odefunc(
     # velocities = derivative of positions
     X_prime[0:L] = v
 
+    if pml is not None:
+        acc, X_prime[2 * L : 3 * L], X_prime[3 * L :] = pml_rates(
+            x, X[2 * L : 3 * L], X[3 * L :], pml[0], pml[1]
+        )
+        X_prime[L : 2 * L] += acc
+
     return X_prime
+
+
+def build_pml(masses, spring_consts, damping, n_pml, strength=1.0, order=2):
+    r"""build_pml
+
+    Continues the linear chain by ``n_pml`` layers of its last layer, which
+    form the discrete perfectly matched layer (PML) of :cite:t:`chern2019`.
+    The PML absorbs the sound leaving the sample, so that the sample needs no
+    substrate thick enough for the echoes to return after the last delay.
+    Its damping rises from the sample into the PML as
+
+    .. math::
+
+        \sigma_j = s\,\omega_0 \left(\frac{j}{n_\mathrm{pml}}\right)^p
+
+    for its layers :math:`j = 1 \dots n_\mathrm{pml}` with the ``strength``
+    :math:`s`, the eigenfrequency :math:`\omega_0 = \sqrt{k/m}` of the last
+    layer, and the ``order`` :math:`p`. A constant damping (:math:`p = 0`)
+    reflects the thermoelastic strain of a heated sample at the per-mille
+    level, which builds up at long delays, when the heat reaches the PML. The
+    quadratic ramp reduces these reflections by more than two orders of
+    magnitude for the same number of layers.
+
+    Args:
+        masses (ndarray[float]): masses of the layers (kg).
+        spring_consts (ndarray[float]): spring constants of the layers.
+        damping (ndarray[float]): phonon damping of the layers (kg/s).
+        n_pml (int): number of layers of the PML.
+        strength (float, optional): largest damping of the PML in units of
+            :math:`\omega_0`. Defaults to 1.
+        order (int, optional): order of the polynomial ramp of the damping,
+            0 for a constant damping. Defaults to 2.
+
+    Returns:
+        (tuple):
+        - *masses (ndarray[float])* - masses including the PML.
+        - *spring_consts (ndarray[float])* - spring constants including the
+          PML.
+        - *damping (ndarray[float])* - phonon damping including the PML.
+        - *pml (tuple)* - damping profile ``sigma`` of all layers, which is
+          zero in the sample, and ``omega_0`` (1/s).
+
+    """
+    masses = np.asarray(masses, dtype=float)
+    L = len(masses)
+    spring_consts = np.reshape(np.asarray(spring_consts, dtype=float), (L, -1))
+    damping = np.ravel(np.asarray(damping, dtype=float))
+    omega_0 = float(np.sqrt(spring_consts[-1, 0] / masses[-1]))
+    ramp = (np.arange(1, n_pml + 1) / max(n_pml, 1)) ** order
+    sigma = np.r_[np.zeros(L), strength * omega_0 * ramp]
+    masses = np.r_[masses, np.full(n_pml, masses[-1])]
+    spring_consts = np.vstack([spring_consts, np.tile(spring_consts[-1], (n_pml, 1))])
+    damping = np.r_[damping, np.full(n_pml, damping[-1])]
+    return masses, spring_consts, damping, (sigma, omega_0)
+
+
+def pml_rates(x, phi, psi, sigma, omega_0):
+    r"""pml_rates
+
+    Additional accelerations of the layers and rates of the auxiliary fields
+    :math:`\phi` and :math:`\psi` of the discrete perfectly matched layer of
+    :cite:t:`chern2019` with the damping :math:`\sigma_i` of the layers:
+
+    .. math::
+
+        \ddot{x}_i & \mathrel{+}= \omega_0
+            (\sigma_i \psi_{i+1} - \sigma_{i-1} \phi_{i-1}) \
+        \dot{\phi}_i & = -\tfrac{1}{2}(\sigma_{i-1}\phi_{i-1} + \sigma_i\phi_i)
+            - \tfrac{1}{2}\omega_0 (x_{i+1} - x_{i-1}) \
+        \dot{\psi}_i & = -\tfrac{1}{2}(\sigma_{i-1}\psi_i + \sigma_i\psi_{i+1})
+            - \tfrac{1}{2}\omega_0 (x_{i+1} - x_{i-1})
+
+    where the last layer is its own right neighbour and the first its own
+    left one. The fields of layers without damping on either side are never
+    used and are kept at zero.
+
+    Args:
+        x (ndarray[float]): shifts of the layers (m).
+        phi (ndarray[float]): auxiliary field :math:`\phi` (m).
+        psi (ndarray[float]): auxiliary field :math:`\psi` (m).
+        sigma (ndarray[float]): damping of the layers (1/s).
+        omega_0 (float): eigenfrequency of the PML (1/s).
+
+    Returns:
+        (tuple):
+        - *acc (ndarray[float])* - additional accelerations (m/s²).
+        - *dphi (ndarray[float])* - rates of :math:`\phi` (m/s).
+        - *dpsi (ndarray[float])* - rates of :math:`\psi` (m/s).
+
+    """
+    L = len(x)
+    ip = np.r_[1:L, L - 1]
+    im = np.r_[0, 0 : L - 1]
+    s_m = sigma[im]
+    acc = omega_0 * (sigma * psi[ip] - s_m * phi[im])
+    grad = x[ip] - x[im]
+    dphi = -0.5 * (s_m * phi[im] + sigma * phi) - 0.5 * omega_0 * grad
+    dpsi = -0.5 * (s_m * psi + sigma * psi[ip]) - 0.5 * omega_0 * grad
+    unused = (sigma == 0) & (s_m == 0)
+    dphi[unused] = 0.0
+    dpsi[unused] = 0.0
+    return acc, dphi, dpsi
 
 
 def force_from_spring(d_X1, d_X2, spring_consts):
@@ -295,7 +431,7 @@ def force_from_damping(v, damping):
     return F
 
 
-def stability_time_step(spring_consts, masses, fraction=1.0, damping=None):
+def stability_time_step(spring_consts, masses, fraction=1.0, damping=None, pml=None):
     r"""stability_time_step
 
     Largest time step the explicit Runge-Kutta schemes may take on the
@@ -329,6 +465,9 @@ def stability_time_step(spring_consts, masses, fraction=1.0, damping=None):
             limit. Defaults to 1.0.
         damping (ndarray[float], optional): phonon damping of the layers
             (kg/s). Defaults to None.
+        pml (tuple, optional): damping profile and eigenfrequency of the
+            perfectly matched layer, whose largest damping is added like the
+            damping rates of the dashpots. Defaults to None.
 
     Returns:
         max_step (float): largest stable time step (s).
@@ -343,6 +482,8 @@ def stability_time_step(spring_consts, masses, fraction=1.0, damping=None):
     if damping is not None:
         gamma = np.abs(np.ravel(np.asarray(damping, dtype=float)))
         omega_max += np.max(2 * (np.r_[0.0, gamma[:-1]] + np.r_[gamma[:-1], 0.0]) / masses)
+    if pml is not None:
+        omega_max += np.max(pml[0])
     if not np.isfinite(omega_max) or omega_max <= 0:
         return np.inf
     return fraction / omega_max

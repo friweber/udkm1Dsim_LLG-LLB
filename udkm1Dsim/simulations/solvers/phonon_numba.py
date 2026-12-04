@@ -75,7 +75,15 @@ _E = np.array([71 / 57600, 0.0, -71 / 16695, 71 / 1920, -17253 / 339200, 22 / 52
 
 
 def solve(
-    x0, delays, force_from_heat, damping, spring_consts, masses, ode_options, progress_bar=False
+    x0,
+    delays,
+    force_from_heat,
+    damping,
+    spring_consts,
+    masses,
+    ode_options,
+    progress_bar=False,
+    pml=None,
 ):
     r"""solve
 
@@ -104,10 +112,14 @@ def solve(
             adaptive integrator.
         progress_bar (bool, optional): enable tqdm progress bar. Defaults
             to False.
+        pml (tuple, optional): damping profile and eigenfrequency of the
+            perfectly matched layer, see
+            :func:`~udkm1Dsim.simulations.solvers.phonon_scipy.build_pml`.
+            Defaults to None.
 
     Returns:
         X (ndarray[float]): shifts and velocities of all layers of shape
-        (M, 2L) [m, m/s].
+        (M, 2L) [m, m/s], followed by the auxiliary fields of the PML.
 
     """
     if not HAS_NUMBA:
@@ -130,7 +142,12 @@ def solve(
     atol = float(ode_options.get("atol", 1e-12))
     max_step = ode_options.get("max_step", np.inf)
     max_step = np.inf if max_step is None else float(max_step)
-    max_step = min(max_step, stability_time_step(spring_consts, masses, damping=damping))
+    max_step = min(max_step, stability_time_step(spring_consts, masses, damping=damping, pml=pml))
+    if pml is None:
+        sigma, omega_0 = np.zeros(L), 0.0
+    else:
+        sigma = np.ascontiguousarray(np.asarray(pml[0], dtype=float))
+        omega_0 = float(pml[1])
     first_step = ode_options.get("first_step", None)
     h = 0.0 if first_step is None else float(first_step)
 
@@ -151,6 +168,8 @@ def solve(
             damping,
             spring_consts,
             masses,
+            sigma,
+            omega_0,
         )
         X[m] = y
         if pbar is not None:
@@ -183,7 +202,7 @@ def _delay_index(t, delays):
 
 
 @njit(cache=True)
-def rhs(m_idx, y, dydt, force_from_heat, damping, spring_consts, masses):
+def rhs(m_idx, y, dydt, force_from_heat, damping, spring_consts, masses, sigma, omega_0):
     r"""rhs
 
     Right-hand side of the equations of motion of the linear chain, written
@@ -203,6 +222,10 @@ def rhs(m_idx, y, dydt, force_from_heat, damping, spring_consts, masses):
         damping (ndarray[float]): phonon damping of the layers (kg/s).
         spring_consts (ndarray[float]): spring constants :math:`L \times J`.
         masses (ndarray[float]): masses of the layers (kg).
+        sigma (ndarray[float]): damping of the perfectly matched layer (1/s),
+            zero without PML, when ``y`` holds only shifts and velocities.
+        omega_0 (float): eigenfrequency of the perfectly matched layer (1/s),
+            see :func:`~udkm1Dsim.simulations.solvers.phonon_scipy.pml_rates`.
 
     """
     L = len(masses)
@@ -230,10 +253,43 @@ def rhs(m_idx, y, dydt, force_from_heat, damping, spring_consts, masses):
         dydt[i] = y[L + i]
         dydt[L + i] = force / masses[i]
 
+    if y.size > 2 * L:
+        # discrete perfectly matched layer, see phonon_scipy.pml_rates
+        for i in range(L):
+            ip = i + 1 if i < L - 1 else i
+            im = i - 1 if i > 0 else 0
+            s_i = sigma[i]
+            s_m = sigma[im]
+            if s_i == 0.0 and s_m == 0.0:
+                dydt[2 * L + i] = 0.0
+                dydt[3 * L + i] = 0.0
+                continue
+            dydt[L + i] += omega_0 * (s_i * y[3 * L + ip] - s_m * y[2 * L + im])
+            grad = y[ip] - y[im]
+            dydt[2 * L + i] = (
+                -0.5 * (s_m * y[2 * L + im] + s_i * y[2 * L + i]) - 0.5 * omega_0 * grad
+            )
+            dydt[3 * L + i] = (
+                -0.5 * (s_m * y[3 * L + i] + s_i * y[3 * L + ip]) - 0.5 * omega_0 * grad
+            )
+
 
 @njit(cache=True)
 def integrate_rk45(
-    y, t0, t1, h, rtol, atol, max_step, delays, force_from_heat, damping, spring_consts, masses
+    y,
+    t0,
+    t1,
+    h,
+    rtol,
+    atol,
+    max_step,
+    delays,
+    force_from_heat,
+    damping,
+    spring_consts,
+    masses,
+    sigma,
+    omega_0,
 ):
     """integrate_rk45
 
@@ -255,6 +311,8 @@ def integrate_rk45(
         damping (ndarray[float]): phonon damping of the layers.
         spring_consts (ndarray[float]): spring constants.
         masses (ndarray[float]): masses of the layers.
+        sigma (ndarray[float]): damping of the perfectly matched layer.
+        omega_0 (float): eigenfrequency of the perfectly matched layer.
 
     Returns:
         h (float): step size the error control asks for next, to be reused
@@ -272,7 +330,7 @@ def integrate_rk45(
     # the force of the delay t0 acts on the whole interval, also at its end
     # point t1, where the force of the next delay starts
     m_idx = _delay_index(t0, delays)
-    rhs(m_idx, y, k[0], force_from_heat, damping, spring_consts, masses)
+    rhs(m_idx, y, k[0], force_from_heat, damping, spring_consts, masses, sigma, omega_0)
 
     if h <= 0.0:
         # initial step size estimate as in scipy's select_initial_step
@@ -315,6 +373,8 @@ def integrate_rk45(
                 damping,
                 spring_consts,
                 masses,
+                sigma,
+                omega_0,
             )
         # y_new now holds the 5th order solution (stage 7 was evaluated at it)
 

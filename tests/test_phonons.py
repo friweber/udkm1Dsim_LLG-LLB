@@ -474,3 +474,117 @@ def test_phonon_num_negative_damping_raises(structure_freestanding, delays, tmp_
             phonon_num.calc_strain_map(delays, *_heating(structure_freestanding, delays))
     finally:
         layer.phonon_damping = damping
+
+
+# perfectly matched layer
+
+
+def _film_on_substrate(n_substrate):
+    """a heated film on a transparent substrate, both with 1 nm layers"""
+    film = Layer(
+        "film",
+        "film",
+        thickness=1 * u.nm,
+        density=8900 * u.kg / u.m**3,
+        sound_vel=5.6 * u.nm / u.ps,
+        lin_therm_exp=1.3e-5 / u.K,
+        heat_capacity=444 * u.J / (u.kg * u.K),
+        therm_cond=90 * u.W / (u.m * u.K),
+    )
+    sub = Layer(
+        "sub",
+        "substrate",
+        thickness=1 * u.nm,
+        density=2200 * u.kg / u.m**3,
+        sound_vel=5.9 * u.nm / u.ps,
+        lin_therm_exp=0.55e-6 / u.K,
+        heat_capacity=730 * u.J / (u.kg * u.K),
+        therm_cond=1.4 * u.W / (u.m * u.K),
+    )
+    S = Structure("film on substrate")
+    S.add_sub_structure(film, 20)
+    S.add_sub_structure(sub, n_substrate)
+    return S
+
+
+def _pml_strain(n_substrate, tmp_path, delays, **kwargs):
+    S = _film_on_substrate(n_substrate)
+    t = delays.to("s").magnitude
+    temp_map = 300 * np.ones((len(delays), S.num_layers))
+    temp_map[np.ix_(t >= 0, np.r_[0:20])] += 100
+    delta_temp_map = np.zeros_like(temp_map)
+    delta_temp_map[1:] = np.diff(temp_map, axis=0)
+    num = PhononNum(
+        S,
+        True,
+        cache_dir=tmp_path,
+        save_data=False,
+        disp_messages=False,
+        progress_bar=False,
+        **kwargs,
+    )
+    num.ode_options.update({"rtol": 1e-7, "atol": 1e-18})
+    return num.get_strain_map(delays, temp_map, delta_temp_map).strain_map
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "scipy",
+        pytest.param(
+            "numba", marks=pytest.mark.skipif(not HAS_NUMBA, reason="numba is not installed")
+        ),
+    ],
+)
+def test_phonon_num_pml_absorbs_the_echo(tmp_path, backend):
+    # the echo of the substrate end returns after 2*400 nm/(5.9 nm/ps) = 136 ps
+    delays = np.r_[-1:60:0.5] * u.ps
+    reference = _pml_strain(400, tmp_path, delays, backend=backend)[:, :20]
+    # 10 nm of substrate: its echo would return to the film after 3.4 ps
+    pml = _pml_strain(10, tmp_path, delays, backend=backend, n_pml=60)[:, :20]
+    bare = _pml_strain(10, tmp_path, delays, backend=backend)[:, :20]
+    scale = np.max(np.abs(reference))
+    assert np.max(np.abs(pml - reference)) < 1e-4 * scale
+    assert np.max(np.abs(bare - reference)) > 0.1 * scale
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba is not installed")
+def test_phonon_num_pml_backends_agree(tmp_path):
+    delays = np.r_[-1:30:0.5] * u.ps
+    scipy = _pml_strain(10, tmp_path, delays, backend="scipy", n_pml=40)
+    numba = _pml_strain(10, tmp_path, delays, backend="numba", n_pml=40)
+    np.testing.assert_allclose(numba, scipy, atol=1e-6 * np.max(np.abs(scipy)))
+
+
+def test_phonon_num_pml_parameters(tmp_path):
+    S = _film_on_substrate(10)
+    delays = np.r_[0:2:0.5] * u.ps
+    temp_map = 300 * np.ones((len(delays), S.num_layers))
+    num = PhononNum(S, True, cache_dir=tmp_path, save_data=False)
+    assert num.n_pml == 0 and num.pml_strength == 1.0 and num.pml_order == 2
+    delta_temp_map = np.zeros_like(temp_map)
+    hash_without = num.get_hash(delays, temp_map, delta_temp_map)
+    num.n_pml = 30
+    assert num.get_hash(delays, temp_map, delta_temp_map) != hash_without
+    num.n_pml = 0
+    assert num.get_hash(delays, temp_map, delta_temp_map) == hash_without
+    for name in ["n_pml", "pml_strength", "pml_order"]:
+        with pytest.raises(ValueError):
+            setattr(num, name, -1)
+    assert "PML" in str(PhononNum(S, True, n_pml=30, cache_dir=tmp_path))
+
+
+def test_build_pml_ramp():
+    from udkm1Dsim.simulations.solvers.phonon_scipy import build_pml, pml_rates
+
+    masses, springs, damping = np.ones(5), np.full((5, 1), 4.0), np.zeros(5)
+    m, k, g, (sigma, omega_0) = build_pml(masses, springs, damping, 4, strength=2.0)
+    assert len(m) == len(k) == len(g) == len(sigma) == 9
+    assert omega_0 == pytest.approx(2.0)
+    np.testing.assert_allclose(sigma, np.r_[0, 0, 0, 0, 0, 2 * 2.0 * (np.r_[1:5] / 4) ** 2])
+    flat = build_pml(masses, springs, damping, 4, strength=2.0, order=0)[3][0]
+    np.testing.assert_allclose(flat[5:], 4.0)
+    # the auxiliary fields of undamped layers stay zero
+    x = np.random.default_rng(0).normal(size=9)
+    acc, dphi, dpsi = pml_rates(x, np.zeros(9), np.zeros(9), sigma, omega_0)
+    assert np.all(dphi[:5] == 0) and np.all(dpsi[:5] == 0) and np.all(acc == 0)
