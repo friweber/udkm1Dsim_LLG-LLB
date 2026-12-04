@@ -1276,3 +1276,117 @@ def test_temporal_profile_of_the_pulse(tmp_path):
     np.testing.assert_allclose(rise[0], 0, atol=1e-6)
     np.testing.assert_allclose(rise[1], 0.5, rtol=1e-3)
     np.testing.assert_allclose(rise[2], 0.5 * (1 + erf(np.sqrt(np.log(2)))), rtol=1e-3)
+
+
+# heat sink
+
+
+def _sink_heat(tmp_path, n_substrate, **kwargs):
+    """an absorbing film on Si, whose optics see a semi-infinite substrate"""
+    from udkm1Dsim import Dispersion
+
+    film = Layer(
+        "film",
+        "film",
+        thickness=1 * u.nm,
+        density=8900 * u.kg / u.m**3,
+        heat_capacity=444 * u.J / (u.kg * u.K),
+        therm_cond=90 * u.W / (u.m * u.K),
+        dielectric=Dispersion.from_ref_index(2.3 + 4.3j),
+    )
+    sub = Layer(
+        "sub",
+        "substrate",
+        thickness=2 * u.nm,
+        density=2330 * u.kg / u.m**3,
+        heat_capacity=700 * u.J / (u.kg * u.K),
+        therm_cond=150 * u.W / (u.m * u.K),
+        dielectric=Dispersion.from_ref_index(3.7),
+    )
+    S = Structure("film on substrate")
+    S.add_sub_structure(film, 10)
+    S.add_sub_structure(sub, n_substrate)
+    S.add_substrate(sub)
+    heat = Heat(
+        S,
+        True,
+        cache_dir=tmp_path,
+        save_data=False,
+        disp_messages=False,
+        progress_bar=False,
+        heat_diffusion=True,
+        **kwargs,
+    )
+    heat.ode_options.update({"rtol": 1e-7, "atol": 1e-9})
+    return heat
+
+
+def test_heat_sink_matches_thick_substrate(tmp_path):
+    # a hot film on cold Si without excitation, the heat spreads sqrt(D t) =
+    # 300 nm into Si within 1 ns
+    delays = np.r_[0:1000:5] * u.ps
+    temps = {}
+    for key, n_substrate, kwargs in [
+        ("reference", 2000, {}),
+        ("sink", 10, {"n_sink": 40}),
+        ("bare", 10, {}),
+    ]:
+        heat = _sink_heat(tmp_path, n_substrate, **kwargs)
+        heat.excitation = {
+            "fluence": [0] * u.mJ / u.cm**2,
+            "delay_pump": [0] * u.ps,
+            "pulse_width": [0] * u.ps,
+        }
+        init = 300 * np.ones((heat.S.num_layers, 1))
+        init[:10] = 400
+        temps[key] = heat.get_temp_map(delays, init * u.K).temp_map[:, :10].mean(axis=1)
+    assert np.max(np.abs(temps["sink"] - temps["reference"])) < 0.1  # K of a 100 K step
+    assert np.max(np.abs(temps["bare"] - temps["reference"])) > 20
+
+
+def test_heat_sink_is_carried_between_excitations(tmp_path):
+    # two pulses split the delays into intervals, the heat sink must keep its
+    # heat, otherwise the film would be tens of K too hot after the second pulse
+    delays = np.r_[-1:400:1] * u.ps
+    temps = []
+    for n_substrate, kwargs in [(2000, {}), (10, {"n_sink": 40})]:
+        heat = _sink_heat(tmp_path, n_substrate, **kwargs)
+        heat.excitation = {
+            "fluence": [5, 5] * u.mJ / u.cm**2,
+            "delay_pump": [0, 200] * u.ps,
+            "pulse_width": [0.1, 0.1] * u.ps,
+        }
+        temps.append(heat.get_temp_map(delays, 300 * u.K).temp_map[:, :10].mean(axis=1))
+    assert np.max(temps[0]) > 450
+    # the remaining difference is the coarse grid of the heat sink in Si
+    assert np.max(np.abs(temps[1] - temps[0])) < 0.3
+
+
+def test_heat_sink_parameters(tmp_path):
+    heat = _sink_heat(tmp_path, 10)
+    assert heat.n_sink == 0 and heat.sink_growth == 1.3
+    delays = np.r_[0:2:0.5] * u.ps
+    hash_without = heat.get_hash(delays, 300)
+    heat.n_sink = 20
+    assert heat.get_hash(delays, 300) != hash_without
+    heat.n_sink = 0
+    assert heat.get_hash(delays, 300) == hash_without
+    with pytest.raises(ValueError):
+        heat.n_sink = -1
+    with pytest.raises(ValueError):
+        heat.sink_growth = 0.9
+    assert "heat sink" in str(_sink_heat(tmp_path, 10, n_sink=20))
+
+
+def test_heat_sink_direct_calls_are_independent(tmp_path):
+    # calc_heat_diffusion keeps no heat in the sink from an earlier call
+    heat = _sink_heat(tmp_path, 10, n_sink=40)
+    init = 300 * np.ones((heat.S.num_layers, 1))
+    init[:10] = 400
+    delays = np.r_[0:100:5] * 1e-12
+    _, _, distances = heat.S._layer_distances()
+    args = (distances, delays, np.r_[0.0], np.r_[0.0], np.r_[0.0])
+    first = heat.calc_heat_diffusion(init.copy(), *args)
+    second = heat.calc_heat_diffusion(init.copy(), *args)
+    assert first.shape == (len(delays), heat.S.num_layers, 1)
+    np.testing.assert_array_equal(first, second)
